@@ -1,0 +1,13 @@
+Inflación y meta:
+https://suameca.banrep.gov.co/estadisticas-economicas/informacionSerie/100001/inflacion_y_meta
+
+Dólar hoy (Tasa representativa del mercado TRM) Tasa de cambio del peso colombiano:
+https://suameca.banrep.gov.co/estadisticas-economicas/informacionSerie/1/tasa_cambio_peso_colombiano_trm_dolar_usd
+
+Índice del mercado accionario COLCAP:
+https://suameca.banrep.gov.co/estadisticas-economicas/informacionSerie/2500/indice_mercado_accionario_colcap
+
+
+Descargar los 3 bases (trm, ipc total, colcap):
+https://suameca.banrep.gov.co/descarga-multiple-de-datos/consolidado
+

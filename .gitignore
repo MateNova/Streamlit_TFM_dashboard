@@ -1,0 +1,16 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# OS / Editor
+.DS_Store
+.vscode/
+
+# Streamlit
+.streamlit/secrets.toml
+
+# Data (decide según tamaño)
+data/raw/
+# data/curated/   # (comenta esta línea si SÍ vas a subir el curated)

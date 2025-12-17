@@ -1,0 +1,13 @@
+
+
+Muchas gracias por realizar la entrega.
+
+La calificación es Apto ya que, a pesar de no haber avanzado mucho en la memoria, creo que la calidad es correcta y todavía queda un tiempo por delante para seguir avanzando con el documento.
+
+Te comento algunos puntos de mejora:
+- Intenta eliminar la cabecera y el número de página de la portada.
+- En el apartado 5 de desarrollo de la contribución, sería ideal si puedes alternar entre le texto y alguna representación gráfica para potenciar lo que estás comentando.
+- Intenta que todas las fórmulas estén en formato fórmula, por ejemplo la que aparece al final de la página 16 .
+- Recuerda que de cara a la entrega final todas las citas deberían estar en formato APA: (Autor, fecha).
+
+Saludos, Marga

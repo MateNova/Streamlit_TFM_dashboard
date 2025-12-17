@@ -1,0 +1,3119 @@
+# ----------------------------------------------------------
+# ----------------------------------------------------------
+# ----------------------------- Home.py
+# ----------------------------------------------------------
+# ----------------------------------------------------------
+
+
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.append(str(ROOT))
+
+import streamlit as st
+import pandas as pd
+
+from src.app_state import sidebar_controls
+from src.utils_fmt import format_date_yyyy_mm, format_es_int, format_es_number
+
+st.set_page_config(page_title="TFM - Home", layout="wide")
+
+st.title("TFM: Salario mínimo, TRM, IPC e inversión (COLCAP + ETFs)")
+
+st.markdown(
+    """
+Este dashboard muestra, de forma simple, cómo se relacionan:
+- **Salario mínimo (SMLV)** en Colombia,
+- **inflación (IPC)** y **tipo de cambio (TRM)**,
+- y el resultado de **ahorrar vs invertir** (COLCAP + ETFs internacionales).
+
+Usa datos **mensuales (fin de mes)**.
+"""
+)
+
+# ✅ rango solo del sidebar mensual (fuente fija pkl)
+df_f, _ = sidebar_controls(default_source="pkl", allow_asset_select=False)
+
+# Asegurar formato mensual sin hora (por si acaso)
+df_f = df_f.copy()
+df_f["date"] = pd.to_datetime(df_f["date"]).dt.to_period("M").dt.to_timestamp("M")
+
+# -----------------------------
+# KPIs arriba
+# -----------------------------
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("Filas (rango)", f"{len(df_f):,}".replace(",", "."))
+c2.metric("Inicio", format_date_yyyy_mm(df_f["date"].min()))
+c3.metric("Fin", format_date_yyyy_mm(df_f["date"].max()))
+c4.metric("Columnas", str(df_f.shape[1]))
+
+# -----------------------------
+# Vista rápida (tabla limpia)
+# -----------------------------
+st.subheader("Vista rápida de los datos")
+
+# Orden sugerido (si existen en el DF)
+preferred_cols = [
+    "date",
+    "smlv_cop",
+    "ipc_anual_yoy",
+    "trm_cop",
+    "colcap",
+    "voo_usd",
+    "vti_usd",
+    "vt_usd",
+]
+cols = [c for c in preferred_cols if c in df_f.columns] + [c for c in df_f.columns if c not in preferred_cols]
+
+preview = df_f[cols].head(20).copy()
+preview["date"] = preview["date"].apply(format_date_yyyy_mm)
+
+# Formateo suave (solo para que se lea mejor sin “hora” ni números eternos)
+for c in ["smlv_cop", "trm_cop"]:
+    if c in preview.columns:
+        preview[c] = preview[c].apply(format_es_int)
+
+for c in ["colcap", "voo_usd", "vti_usd", "vt_usd", "ipc_anual_yoy"]:
+    if c in preview.columns:
+        # IPC YoY con 2 decimales, precios igual
+        preview[c] = preview[c].apply(lambda x: format_es_number(x, 2))
+
+st.dataframe(preview, use_container_width=True)
+
+st.caption("Home OK ✅")
+
+
+
+
+
+
+
+
+# ----------------------------------------------------------
+# ----------------------------------------------------------
+# ----------------------------- 1_Salario_y_poder_adquisitivo.py
+# ----------------------------------------------------------
+# ----------------------------------------------------------
+
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT))
+
+import numpy as np
+import pandas as pd
+import streamlit as st
+import plotly.express as px
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+
+from src.app_state import sidebar_controls
+from src.utils_fmt import (
+    pct_change_safe,
+    base100_series,
+    format_es_number,
+    format_es_int,
+    format_date_yyyy_mm,
+)
+from src.ui_cards import inject_kpi_cards_css, kpi_card_html, render_kpi_cards
+
+# -----------------------------
+# Page
+# -----------------------------
+st.set_page_config(page_title="1 Salario y poder adquisitivo", layout="wide")
+st.title("1) Salario y poder adquisitivo: COP vs USD (impacto TRM)")
+
+df, _ = sidebar_controls(default_source="pkl", allow_asset_select=False)
+
+# Validaciones mínimas
+required_cols = {"date", "smlv_cop", "trm_cop"}
+missing = required_cols - set(df.columns)
+if missing:
+    st.error(f"Faltan columnas en el dataset: {sorted(list(missing))}")
+    st.stop()
+
+df = df.copy()
+df["date"] = pd.to_datetime(df["date"])
+df = df.sort_values("date").reset_index(drop=True)
+
+# -----------------------------
+# Variables derivadas
+# -----------------------------
+df["smlv_usd"] = (
+    pd.to_numeric(df["smlv_cop"], errors="coerce")
+    / pd.to_numeric(df["trm_cop"], errors="coerce")
+)
+
+df["smlv_usd_yoy_pct"] = pct_change_safe(df["smlv_usd"], periods=12)
+df["trm_yoy_pct"] = pct_change_safe(df["trm_cop"], periods=12)
+
+# -----------------------------
+# Texto guía
+# -----------------------------
+st.markdown(
+    """
+**Idea clave:** en COP el SMLV suele subir (por decretos), pero **en USD puede bajar**
+si la TRM sube más rápido.
+
+Aquí se usa TRM **fin de mes**, coherente con una serie **mensual**.
+"""
+)
+
+# -------------------------
+# KPIs visuales (4 tarjetas)
+# -------------------------
+inject_kpi_cards_css()
+
+from src.theme import PLOTLY_SERIES_COLORS as KPI_COLORS 
+
+last = df.dropna(subset=["smlv_cop", "trm_cop", "smlv_usd"]).iloc[-1]
+last_date = last["date"]
+
+last_smlv_usd_yoy = df["smlv_usd_yoy_pct"].iloc[-1]
+last_trm_yoy = df["trm_yoy_pct"].iloc[-1]
+
+usd_por_1000 = 1000.0 / float(last["trm_cop"]) if float(last["trm_cop"]) != 0 else np.nan
+
+cards = [
+    kpi_card_html(
+        "SMLV (COP) último mes",
+        f"${format_es_int(last['smlv_cop'])} COP",
+        "Valor nominal del salario mínimo.",
+        KPI_COLORS["SMLV (COP)"],
+    ),
+    kpi_card_html(
+        "TRM (COP/USD) último mes",
+        f"${format_es_int(last['trm_cop'])}",
+        (f"Variación anual (YoY): <b>{format_es_number(last_trm_yoy, 2)}%</b>" if pd.notna(last_trm_yoy)
+         else "Variación anual (YoY): <b>—</b>"),
+        KPI_COLORS["TRM (COP/USD)"],
+    ),
+    kpi_card_html(
+        "SMLV (USD) último mes",
+        f"${format_es_number(last['smlv_usd'], 2)} USD",
+        (f"Variación anual (YoY): <b>{format_es_number(last_smlv_usd_yoy, 2)}%</b>" if pd.notna(last_smlv_usd_yoy)
+         else "Variación anual (YoY): <b>—</b>"),
+        KPI_COLORS["SMLV (USD)"],
+    ),
+    kpi_card_html(
+        "USD por $1.000 COP (aprox)",
+        f"${format_es_number(usd_por_1000, 4)}",
+        "Cuántos USD compras con $1.000 COP a esa TRM.",
+        KPI_COLORS["USD por $1.000 COP"],
+    ),
+]
+
+render_kpi_cards(cards)
+st.caption(f"Último mes disponible: **{format_date_yyyy_mm(last_date)}**.")
+
+
+# -----------------------------
+# Gráfica 1: SMLV (COP) + TRM
+# -----------------------------
+st.markdown(
+    """
+### SMLV en COP vs TRM (fin de mes)
+**Cómo leerla:** si el SMLV sube pero la TRM también sube fuerte,
+tu salario **pierde valor en USD** aunque en COP aumente.
+"""
+)
+
+fig_dual = make_subplots(specs=[[{"secondary_y": True}]])
+
+fig_dual.add_trace(
+    go.Scatter(x=df["date"], y=df["smlv_cop"], mode="lines", name="SMLV"),
+    secondary_y=False,
+)
+
+fig_dual.add_trace(
+    go.Scatter(x=df["date"], y=df["trm_cop"], mode="lines", name="TRM"),
+    secondary_y=True,
+)
+
+fig_dual.update_layout(
+    title="SMLV (COP) y TRM (COP/USD) — fin de mes",
+    hovermode="x unified",
+    margin=dict(l=10, r=10, t=60, b=10),
+    legend=dict(orientation="v", yanchor="top", y=1.02, xanchor="left", x=1.02),
+)
+
+fig_dual.update_yaxes(title_text="SMLV (COP)", tickformat=",.0f", secondary_y=False)
+fig_dual.update_yaxes(title_text="TRM (COP/USD)", secondary_y=True)
+fig_dual.update_xaxes(hoverformat="%Y-%m")
+
+st.plotly_chart(fig_dual, use_container_width=True)
+
+
+# -----------------------------
+# Gráfica 2: SMLV en USD
+# -----------------------------
+st.markdown(
+    """
+### SMLV medido en USD (SMLV / TRM)
+Cuando esta curva baja, el salario **compra menos dólares**.
+"""
+)
+
+fig_usd = px.line(
+    df,
+    x="date",
+    y="smlv_usd",
+    title="SMLV en USD (SMLV / TRM) — fin de mes",
+)
+
+fig_usd.update_layout(
+    hovermode="x unified",
+    xaxis_title="",
+    yaxis_title="SMLV (USD)",
+    margin=dict(l=10, r=10, t=60, b=10),
+    legend=dict(orientation="v", yanchor="top", y=1, xanchor="left", x=1.02),
+)
+
+fig_usd.update_traces(
+    name="SMLV (USD)",
+    hovertemplate="SMLV (USD): %{y:.2f}<extra></extra>",
+)
+
+fig_usd.update_xaxes(hoverformat="%Y-%m")
+
+st.plotly_chart(fig_usd, use_container_width=True)
+
+# -----------------------------
+# Gráfica 3: Base 100
+# -----------------------------
+st.markdown(
+    """
+### Comparación relativa (Base 100)
+**Pregunta:** ¿qué se movió más en el periodo?
+"""
+)
+
+tmp = df[["date", "smlv_usd", "trm_cop"]].dropna().copy()
+tmp["SMLV (USD)"] = base100_series(tmp["smlv_usd"])
+tmp["TRM"] = base100_series(tmp["trm_cop"])
+
+tmp_long = tmp.melt(
+    id_vars=["date"],
+    value_vars=["SMLV (USD)", "TRM"],
+    var_name="Serie",
+    value_name="Base100",
+)
+
+fig_b100 = px.line(
+    tmp_long,
+    x="date",
+    y="Base100",
+    color="Serie",
+    title="Base 100: SMLV en USD vs TRM",
+)
+
+fig_b100.update_layout(
+    hovermode="x unified",
+    xaxis_title="",
+    yaxis_title="Base 100",
+    margin=dict(l=10, r=10, t=60, b=10),
+    legend=dict(orientation="v", yanchor="top", y=1, xanchor="left", x=1.02),
+)
+
+fig_b100.update_traces(
+    hovertemplate="%{fullData.name}: %{y:.2f}<extra></extra>",
+)
+
+fig_b100.update_xaxes(hoverformat="%Y-%m")
+
+st.plotly_chart(fig_b100, use_container_width=True)
+
+# -----------------------------
+# Tabla: últimos 24 meses
+# -----------------------------
+st.markdown("### Detalle (últimos 24 meses)")
+st.caption("Son las **24 últimas observaciones mensuales** disponibles.")
+
+tail = df[
+    ["date", "smlv_cop", "trm_cop", "smlv_usd", "trm_yoy_pct", "smlv_usd_yoy_pct"]
+].tail(24).copy()
+
+tail["date"] = tail["date"].apply(format_date_yyyy_mm)
+
+tail_show = tail.copy()
+tail_show["smlv_cop"] = tail_show["smlv_cop"].apply(format_es_int)
+tail_show["trm_cop"] = tail_show["trm_cop"].apply(format_es_int)
+tail_show["smlv_usd"] = tail_show["smlv_usd"].apply(lambda x: format_es_number(x, 2))
+tail_show["trm_yoy_pct"] = tail_show["trm_yoy_pct"].apply(
+    lambda x: f"{format_es_number(x, 2)}%" if pd.notna(x) else ""
+)
+tail_show["smlv_usd_yoy_pct"] = tail_show["smlv_usd_yoy_pct"].apply(
+    lambda x: f"{format_es_number(x, 2)}%" if pd.notna(x) else ""
+)
+
+tail_show = tail_show.rename(
+    columns={
+        "date": "Mes",
+        "smlv_cop": "SMLV (COP)",
+        "trm_cop": "TRM (COP/USD)",
+        "smlv_usd": "SMLV (USD)",
+        "trm_yoy_pct": "TRM YoY",
+        "smlv_usd_yoy_pct": "SMLV USD YoY",
+    }
+)
+
+st.dataframe(tail_show, use_container_width=True)
+
+with st.expander("Notas metodológicas"):
+    st.markdown(
+        """
+- TRM **fin de mes** (serie mensual).
+- Conversión simple: **SMLV (COP) / TRM (COP/USD)**.
+- El análisis de **poder adquisitivo real (IPC)** va en una página separada.
+"""
+    )
+
+
+
+
+
+
+
+
+# ----------------------------------------------------------
+# ----------------------------------------------------------
+# ----------------------------- 2_Salario_real_e_IPC.py
+# ----------------------------------------------------------
+# ----------------------------------------------------------
+
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT))
+
+import numpy as np
+import pandas as pd
+import streamlit as st
+import plotly.express as px
+
+from src.app_state import sidebar_controls
+from src.utils_fmt import (
+    pct_change_safe,
+    base100_series,
+    format_es_number,
+    format_es_int,
+    format_date_yyyy_mm,
+)
+from src.prep import ipc_index_from_yoy
+from src.ui_cards import inject_kpi_cards_css, kpi_card_html, render_kpi_cards
+
+st.set_page_config(page_title="2 Salario real e inflación (IPC)", layout="wide")
+st.title("2) Salario real e inflación (IPC)")
+
+df, _ = sidebar_controls(default_source="pkl", allow_asset_select=False)
+
+# -----------------------------
+# Validaciones mínimas
+# -----------------------------
+required = {"date", "smlv_cop", "trm_cop"}
+missing = required - set(df.columns)
+if missing:
+    st.error(f"Faltan columnas en el dataset: {sorted(list(missing))}")
+    st.stop()
+
+df = df.copy()
+df["date"] = pd.to_datetime(df["date"])
+df = df.sort_values("date").reset_index(drop=True)
+
+# -----------------------------
+# Encontrar IPC (index o YoY)
+# -----------------------------
+ipc_index_col = None
+ipc_yoy_col = None
+
+for c in ["ipc_index", "ipc_cpi", "cpi_index", "ipc"]:
+    if c in df.columns:
+        ipc_index_col = c
+        break
+
+for c in ["ipc_yoy", "ipc_yoy_pct", "ipc_yoy_percent", "ipc_anual_yoy"]:
+    if c in df.columns:
+        ipc_yoy_col = c
+        break
+
+if ipc_index_col is None and ipc_yoy_col is None:
+    st.error("No encontré IPC en la base. Revisa que exista `ipc_index` o una columna YoY de IPC.")
+    st.stop()
+
+# -----------------------------
+# Construir IPC index si hace falta
+# -----------------------------
+if ipc_index_col is not None:
+    df["ipc_index"] = pd.to_numeric(df[ipc_index_col], errors="coerce")
+else:
+    df["ipc_index"] = ipc_index_from_yoy(df[ipc_yoy_col], base=100.0)
+
+# Mensaje NO técnico para público general
+st.caption("Nota: el IPC se usa para convertir el salario a valores “reales”, es decir, descontando inflación.")
+
+# -----------------------------
+# Variables derivadas
+# -----------------------------
+df["smlv_usd"] = pd.to_numeric(df["smlv_cop"], errors="coerce") / pd.to_numeric(df["trm_cop"], errors="coerce")
+
+ipc0 = df["ipc_index"].dropna().iloc[0] if df["ipc_index"].dropna().shape[0] > 0 else np.nan
+df["deflator"] = df["ipc_index"] / ipc0
+
+df["smlv_real_cop"] = pd.to_numeric(df["smlv_cop"], errors="coerce") / df["deflator"]
+df["smlv_real_usd"] = df["smlv_real_cop"] / pd.to_numeric(df["trm_cop"], errors="coerce")
+
+df["smlv_real_cop_yoy"] = pct_change_safe(df["smlv_real_cop"], periods=12)
+
+# -----------------------------
+# Colores fijos (misma serie = mismo color en todas las gráficas)
+# -----------------------------
+
+from src.theme import PLOTLY_SERIES_COLORS as COLOR_MAP 
+
+# -----------------------------
+# Narrativa
+# -----------------------------
+st.markdown(
+    """
+**Idea clave:** el salario puede subir “en papel”, pero lo que realmente importa es **cuánto puedes comprar** con ese dinero.  
+Por eso aquí miramos el **salario real**, descontando inflación (IPC).
+"""
+)
+
+# -------------------------
+# KPIs visuales (4 tarjetas)
+# -------------------------
+inject_kpi_cards_css()
+# Colores
+from src.theme import PLOTLY_SERIES_COLORS as KPI_COLORS 
+
+last = df.dropna(subset=["smlv_cop", "smlv_real_cop", "ipc_index"]).iloc[-1]
+last_date = last["date"]
+
+real_series = df["smlv_real_cop"].dropna()
+real_change = ((real_series.iloc[-1] / real_series.iloc[0] - 1) * 100) if real_series.shape[0] > 1 else np.nan
+
+last_real_yoy = df["smlv_real_cop_yoy"].iloc[-1]
+
+cards = [
+    kpi_card_html(
+        "SMLV nominal (COP) último mes",
+        f"${format_es_int(last['smlv_cop'])} COP",
+        "El valor “en papel” (sin ajustar por inflación).",
+        KPI_COLORS["SMLV nominal"],
+    ),
+    kpi_card_html(
+        "SMLV real (COP) último mes",
+        f"${format_es_int(last['smlv_real_cop'])} COP",
+        "Ajustado por inflación (poder adquisitivo).",
+        KPI_COLORS["SMLV real"],
+    ),
+    kpi_card_html(
+        "Cambio real total (periodo)",
+        f"{format_es_number(real_change, 2)}%",
+        "Comparado contra el inicio del rango.",
+        KPI_COLORS["Cambio real total"],
+    ),
+    kpi_card_html(
+        "SMLV real YoY (último mes)",
+        (f"{format_es_number(last_real_yoy, 2)}%" if pd.notna(last_real_yoy) else "—"),
+        "Variación real vs el mismo mes del año anterior.",
+        KPI_COLORS["SMLV real YoY"],
+    ),
+]
+
+render_kpi_cards(cards)
+st.caption(f"Último mes disponible: **{format_date_yyyy_mm(last_date)}**.")
+
+
+# -----------------------------
+# Gráfica 1: Nominal vs Real (COP)
+# -----------------------------
+st.markdown(
+    """
+### SMLV nominal vs SMLV real (COP)
+**Cómo leerla:** si la línea “real” crece poco (o cae), la inflación se está comiendo el aumento.
+"""
+)
+
+g1 = df[["date", "smlv_cop", "smlv_real_cop"]].dropna().copy()
+g1_long = g1.melt(id_vars=["date"], value_vars=["smlv_cop", "smlv_real_cop"], var_name="Serie", value_name="Valor")
+
+map_names = {"smlv_cop": "SMLV nominal", "smlv_real_cop": "SMLV real"}
+g1_long["Serie"] = g1_long["Serie"].map(map_names)
+
+fig1 = px.line(
+    g1_long,
+    x="date",
+    y="Valor",
+    color="Serie",
+    title="SMLV nominal vs real (COP)",
+    color_discrete_map=COLOR_MAP,
+)
+
+fig1.update_layout(
+    hovermode="x unified",
+    xaxis_title="",
+    yaxis_title="Valor en COP",
+    margin=dict(l=10, r=10, t=60, b=10),
+    legend=dict(orientation="v", yanchor="top", y=1, xanchor="left", x=1.02),
+)
+
+# Hover con separador de miles (Plotly default miles=','), sin repetir fecha
+fig1.update_traces(hovertemplate="%{fullData.name}: %{y:,.0f}<extra></extra>")
+fig1.update_xaxes(hoverformat="%Y-%m")
+
+st.plotly_chart(fig1, use_container_width=True)
+
+# -----------------------------
+# Gráfica 2: SMLV real en USD
+# -----------------------------
+st.markdown(
+    """
+### SMLV real medido en USD
+Aquí ves el poder adquisitivo real **y además** el efecto TRM (porque pasas a USD).
+"""
+)
+
+g2 = df[["date", "smlv_real_usd"]].dropna().copy()
+
+fig2 = px.line(
+    g2,
+    x="date",
+    y="smlv_real_usd",
+    title="SMLV real en USD — fin de mes",
+)
+
+fig2.update_layout(
+    hovermode="x unified",
+    xaxis_title="",
+    yaxis_title="SMLV real en USD",
+    margin=dict(l=10, r=10, t=60, b=10),
+    legend=dict(orientation="v", yanchor="top", y=1, xanchor="left", x=1.02),
+)
+
+fig2.update_traces(
+    name="SMLV real (USD)",
+    hovertemplate="SMLV real (USD): %{y:,.2f}<extra></extra>",
+)
+fig2.update_xaxes(hoverformat="%Y-%m")
+
+st.plotly_chart(fig2, use_container_width=True)
+
+# -----------------------------
+# Gráfica 3: Base100 (Nominal vs Real) + IPC
+# -----------------------------
+st.markdown(
+    """
+### Comparación relativa (Base 100): Nominal vs Real + IPC
+**Pregunta:** ¿quién “se comió” el aumento?  
+Si el **IPC** sube más rápido que el **salario real**, el poder adquisitivo no mejora mucho.
+"""
+)
+
+tmp = df[["date", "smlv_cop", "smlv_real_cop", "ipc_index"]].dropna().copy()
+tmp["SMLV nominal"] = base100_series(tmp["smlv_cop"])
+tmp["SMLV real"] = base100_series(tmp["smlv_real_cop"])
+tmp["IPC"] = base100_series(tmp["ipc_index"])
+
+tmp_long = tmp.melt(
+    id_vars=["date"],
+    value_vars=["SMLV nominal", "SMLV real", "IPC"],
+    var_name="Serie",
+    value_name="Base100",
+)
+
+fig3 = px.line(
+    tmp_long,
+    x="date",
+    y="Base100",
+    color="Serie",
+    title="Base 100: SMLV nominal vs real vs IPC",
+    color_discrete_map=COLOR_MAP,
+)
+
+fig3.update_layout(
+    hovermode="x unified",
+    xaxis_title="",
+    yaxis_title="Base 100",
+    margin=dict(l=10, r=10, t=60, b=10),
+    legend=dict(orientation="v", yanchor="top", y=1, xanchor="left", x=1.02),
+)
+
+fig3.update_traces(hovertemplate="%{fullData.name}: %{y:,.2f}<extra></extra>")
+fig3.update_xaxes(hoverformat="%Y-%m")
+
+st.plotly_chart(fig3, use_container_width=True)
+
+# -----------------------------
+# Tabla: últimos 24 meses (formato ES)
+# -----------------------------
+st.markdown("### Detalle (últimos 24 meses)")
+st.caption("Son las **24 últimas observaciones mensuales** del rango seleccionado.")
+
+cols = ["date", "smlv_cop", "smlv_real_cop", "ipc_index", "smlv_real_usd", "smlv_real_cop_yoy"]
+tail = df[cols].tail(24).copy()
+tail["date"] = tail["date"].apply(format_date_yyyy_mm)
+
+tail_show = tail.copy()
+tail_show["smlv_cop"] = tail_show["smlv_cop"].apply(format_es_int)
+tail_show["smlv_real_cop"] = tail_show["smlv_real_cop"].apply(format_es_int)
+tail_show["ipc_index"] = tail_show["ipc_index"].apply(lambda x: format_es_number(x, 2))
+tail_show["smlv_real_usd"] = tail_show["smlv_real_usd"].apply(lambda x: format_es_number(x, 2))
+tail_show["smlv_real_cop_yoy"] = tail_show["smlv_real_cop_yoy"].apply(
+    lambda x: f"{format_es_number(x, 2)}%" if pd.notna(x) else ""
+)
+
+tail_show = tail_show.rename(
+    columns={
+        "date": "Mes",
+        "smlv_cop": "SMLV nominal (COP)",
+        "smlv_real_cop": "SMLV real (COP)",
+        "ipc_index": "IPC (índice)",
+        "smlv_real_usd": "SMLV real (USD)",
+        "smlv_real_cop_yoy": "SMLV real YoY",
+    }
+)
+
+st.dataframe(tail_show, use_container_width=True)
+
+with st.expander("Notas metodológicas"):
+    st.markdown(
+        """
+- **Salario real (COP)**: salario ajustado por inflación (IPC), para comparar en “pesos constantes”.
+- **Salario real (USD)**: salario real convertido a dólares con la TRM del mes.
+"""
+    )
+
+
+
+
+
+
+# ----------------------------------------------------------
+# ----------------------------------------------------------
+# ----------------------------- 3_DCA_Comparativo.py
+# ----------------------------------------------------------
+# ----------------------------------------------------------
+
+import sys
+from pathlib import Path
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT))
+
+import streamlit as st
+import pandas as pd
+import numpy as np
+import plotly.graph_objects as go
+
+from src.app_state import sidebar_controls
+from src.dca import simulate_dca_many, cagr_from_series, monthly_returns, max_drawdown_from_value
+from src.ui_cards import inject_kpi_cards_css, kpi_card_html, render_kpi_cards
+
+
+# -------------------------
+# Reglas de validez de métricas (para evitar números engañosos)
+# -------------------------
+MIN_YEARS_FOR_CAGR = 3.0   # recomendado: >= 3 años
+MIN_MONTHS_FOR_VOL = 24    # recomendado: >= 24 meses
+MIN_MONTHS_FOR_MAXDD = 6   # opcional: si quieres evitar maxdd en ventanas ridículas
+
+# -------------------------
+# Formato ES
+# -------------------------
+def fmt_int_es(x: float) -> str:
+    if x is None or pd.isna(x):
+        return "—"
+    return f"{x:,.0f}".replace(",", ".")
+
+def fmt_float_es(x: float, dec: int = 2) -> str:
+    if x is None or pd.isna(x):
+        return "—"
+    s = f"{x:,.{dec}f}"
+    return s.replace(",", "X").replace(".", ",").replace("X", ".")
+
+def fmt_pct_es(x: float, dec: int = 2) -> str:
+    if x is None or pd.isna(x):
+        return "—"
+    return fmt_float_es(x * 100, dec=dec) + "%"
+
+# -------------------------
+# Colores fijos por activo (1 color = 1 activo)
+# -------------------------
+from src.theme import KPI_ACTIVE_COLORS as COLORS
+
+st.set_page_config(page_title="3 DCA Comparativo", layout="wide")
+st.title("3) DCA Comparativo (COLCAP vs VOO vs VTI vs VT)")
+
+df, _ = sidebar_controls(default_source="pkl", allow_asset_select=False)
+
+st.sidebar.header("Simulación DCA")
+contrib_cop = st.sidebar.number_input(
+    "Aporte mensual",
+    min_value=50_000,
+    max_value=50_000_000,
+    value=100_000,
+    step=50_000,
+)
+
+# Qué activos comparar
+specs = [
+    {"name": "COLCAP", "price_col": "colcap", "currency": "COP"},
+    {"name": "VOO", "price_col": "voo_usd", "currency": "USD"},
+    {"name": "VTI", "price_col": "vti_usd", "currency": "USD"},
+    {"name": "VT", "price_col": "vt_usd", "currency": "USD"},
+]
+
+# Simular todos
+sims = simulate_dca_many(df, specs, contrib_cop=contrib_cop)
+
+# Horizonte real del rango seleccionado (común para todos)
+n_months = int(df["date"].dt.to_period("M").nunique())
+years = n_months / 12.0
+
+# Construir serie comparativa (valor en COP)
+plot_df = pd.DataFrame({"date": list(sims.values())[0]["date"]})
+for name, sim in sims.items():
+    plot_df[name] = sim["value_cop"].values
+
+# -------------------------
+# Tabla de KPIs por activo (numérica)
+# -------------------------
+rows = []
+for sp in specs:
+    name = sp["name"]
+    sim = sims[name]
+
+    final_cop = float(sim["value_cop"].iloc[-1])
+    contrib_cop_cum = float(sim["contrib_cop_cum"].iloc[-1])
+    gain_cop = final_cop - contrib_cop_cum
+    gain_pct = (final_cop / contrib_cop_cum - 1) if contrib_cop_cum > 0 else np.nan
+
+    rets = monthly_returns(sim["value_cop"])
+
+    # % meses positivos (sí se puede mostrar casi siempre, pero evita NaNs)
+    pos_months = (rets.dropna() > 0).mean() if rets.dropna().shape[0] else np.nan
+
+    # CAGR: solo si el horizonte es suficientemente largo
+    if years >= MIN_YEARS_FOR_CAGR:
+        cagr = cagr_from_series(sim["value_cop"])
+    else:
+        cagr = np.nan
+
+    # Vol anual: solo si hay suficientes meses
+    if n_months >= MIN_MONTHS_FOR_VOL and rets.dropna().shape[0] >= (MIN_MONTHS_FOR_VOL - 1):
+        vol_ann = rets.std() * (12 ** 0.5)
+    else:
+        vol_ann = np.nan
+
+    # MaxDD: opcional condicionar para que no salga 0% raro en ventanas cortas
+    if n_months >= MIN_MONTHS_FOR_MAXDD:
+        maxdd = max_drawdown_from_value(sim["value_cop"])
+    else:
+        maxdd = np.nan
+
+    rows.append({
+        "Activo": name,
+        "Valor final (COP)": final_cop,
+        "Aportes (COP)": contrib_cop_cum,
+        "Ganancia (COP)": gain_cop,
+        "Ganancia (%)": gain_pct,
+        "CAGR aprox": cagr,
+        "Vol anual": vol_ann,
+        "MaxDD": maxdd,
+        "% meses +": pos_months,
+    })
+
+kpi = pd.DataFrame(rows)
+
+
+# -------------------------
+# KPIs visuales (4 tarjetas) ordenadas por Ganancia (%)
+# -------------------------
+inject_kpi_cards_css()
+
+kpi_sorted_cards = kpi.sort_values("Ganancia (%)", ascending=False).reset_index(drop=True)
+
+cards_html = []
+for _, r in kpi_sorted_cards.iterrows():
+    name = str(r["Activo"])
+    final_cop = float(r["Valor final (COP)"])
+    gain_pct = float(r["Ganancia (%)"])
+
+    color = COLORS.get(name, "#999999")
+
+    main = f"{fmt_int_es(final_cop)} COP"
+    sub = f"Ganancia: <b>{fmt_pct_es(gain_pct, dec=1)}</b>"
+
+    cards_html.append(
+        kpi_card_html(
+            title=name,
+            main=main,
+            sub=sub,
+            color=color,
+        )
+    )
+
+render_kpi_cards(cards_html)
+
+
+# -------------------------
+# Gráfico principal (4 activos) con colores fijos
+# -------------------------
+st.subheader("Evolución del portafolio con DCA (valor en COP)")
+
+st.markdown(
+    """
+**¿Qué responde esta gráfica?**  
+Si hubieras aportado la **misma cantidad en COP cada mes**, ¿cuánto dinero habrías acumulado en cada alternativa?
+
+**Cómo leerla:**
+- Todas las líneas parten “cerca” porque el DCA empieza con pocos aportes.
+- La separación entre líneas muestra quién terminó con **más dinero** (no quién “subió más %” como precio).
+- Para ETFs en USD: cada mes el aporte COP se convierte a USD con la **TRM del mes**, se compra el ETF y luego se vuelve a medir en COP.
+"""
+)
+
+# Lectura rápida: quién termina arriba/abajo (final_value_cop)
+finals = {sp["name"]: float(sims[sp["name"]]["value_cop"].iloc[-1]) for sp in specs}
+best_name = max(finals, key=finals.get)
+worst_name = min(finals, key=finals.get)
+
+st.info(
+    f"Lectura rápida del rango: el que más dinero acumuló fue **{best_name}** "
+    f"({fmt_int_es(finals[best_name])} COP) y el que menos fue **{worst_name}** "
+    f"({fmt_int_es(finals[worst_name])} COP)."
+)
+
+fig = go.Figure()
+for sp in specs:
+    name = sp["name"]
+    fig.add_trace(go.Scatter(
+        x=plot_df["date"],
+        y=plot_df[name],
+        mode="lines",
+        name=name,
+        line=dict(color=COLORS[name], width=2.5),
+    ))
+
+fig.update_layout(
+    title="DCA comparativo - Valor del portafolio en COP",
+    xaxis_title="",
+    yaxis_title="COP",
+    legend_title="Activo",
+    hovermode="x unified",
+)
+st.plotly_chart(fig, use_container_width=True)
+
+st.caption("Nota: ETFs en USD se convierten a COP usando TRM fin de mes del mismo periodo. Esta gráfica es ‘resultado económico con aportes’, no ‘rendimiento del precio’.")
+
+
+# -------------------------
+# Winner vs Loser vs Ahorro simple (2 gráficos en horizontal)
+# -------------------------
+st.subheader("Comparación clara: inversión vs ahorro simple")
+
+st.markdown(
+    """
+**¿Qué responde esta sección?**  
+Aquí comparamos el **mejor** y el **peor** del DCA contra el “ahorro simple” (guardar la plata sin invertir).
+
+**Cómo leerla:**
+- **Ahorro simple** = aportes acumulados (línea “piso”).
+- Si la línea del activo está por encima del ahorro simple ⇒ **hubo ganancia**.
+- Si está por debajo ⇒ **hubo pérdida**, a pesar de aportar mes a mes.
+"""
+)
+
+winner_name = kpi_sorted_cards.loc[0, "Activo"]
+loser_name  = kpi_sorted_cards.loc[len(kpi_sorted_cards) - 1, "Activo"]
+
+any_sim = next(iter(sims.values()))
+savings = any_sim[["date", "contrib_cop_cum"]].rename(columns={"contrib_cop_cum": "Ahorro simple"})
+
+def build_compare_df(name: str) -> pd.DataFrame:
+    sim = sims[name][["date", "value_cop"]].rename(columns={"value_cop": name})
+    out = savings.merge(sim, on="date", how="inner")
+    out["Promedio 4 activos"] = plot_df[[sp["name"] for sp in specs]].mean(axis=1).values
+    return out
+
+# Lectura rápida: diferencia final vs ahorro simple (COP)
+last_savings = float(savings["Ahorro simple"].iloc[-1])
+last_win = float(sims[winner_name]["value_cop"].iloc[-1])
+last_lose = float(sims[loser_name]["value_cop"].iloc[-1])
+
+st.info(
+    f"Lectura rápida: al final del rango, **{winner_name}** quedó "
+    f"{'por encima' if last_win >= last_savings else 'por debajo'} del ahorro simple por "
+    f"**{fmt_int_es(abs(last_win - last_savings))} COP**. "
+    f"En cambio **{loser_name}** quedó "
+    f"{'por encima' if last_lose >= last_savings else 'por debajo'} por "
+    f"**{fmt_int_es(abs(last_lose - last_savings))} COP**."
+)
+
+colA, colB = st.columns(2)
+
+with colA:
+    df_w = build_compare_df(winner_name)
+    fig_w = go.Figure()
+    fig_w.add_trace(go.Scatter(
+        x=df_w["date"], y=df_w[winner_name], mode="lines",
+        name=winner_name, line=dict(color=COLORS[winner_name], width=2.5)
+    ))
+    fig_w.add_trace(go.Scatter(
+        x=df_w["date"], y=df_w["Ahorro simple"], mode="lines",
+        name="Ahorro simple", line=dict(color=COLORS.get("Ahorro simple", "#7f7f7f"), width=2)
+    ))
+    fig_w.add_trace(go.Scatter(
+        x=df_w["date"], y=df_w["Promedio 4 activos"], mode="lines",
+        name="Promedio 4 activos",
+        line=dict(color=COLORS.get("Promedio 4 activos", "#bcbd22"), width=1.8, dash="dot")
+    ))
+    fig_w.update_layout(
+        title=f"Mayor ganancia (DCA): {winner_name} vs Ahorro simple",
+        hovermode="x unified",
+        xaxis_title="",
+        yaxis_title="COP",
+    )
+    st.plotly_chart(fig_w, use_container_width=True)
+
+with colB:
+    df_l = build_compare_df(loser_name)
+    fig_l = go.Figure()
+    fig_l.add_trace(go.Scatter(
+        x=df_l["date"], y=df_l[loser_name], mode="lines",
+        name=loser_name, line=dict(color=COLORS[loser_name], width=2.5)
+    ))
+    fig_l.add_trace(go.Scatter(
+        x=df_l["date"], y=df_l["Ahorro simple"], mode="lines",
+        name="Ahorro simple", line=dict(color=COLORS.get("Ahorro simple", "#7f7f7f"), width=2)
+    ))
+    fig_l.add_trace(go.Scatter(
+        x=df_l["date"], y=df_l["Promedio 4 activos"], mode="lines",
+        name="Promedio 4 activos",
+        line=dict(color=COLORS.get("Promedio 4 activos", "#bcbd22"), width=1.8, dash="dot")
+    ))
+    fig_l.update_layout(
+        title=f"Menor ganancia (DCA): {loser_name} vs Ahorro simple",
+        hovermode="x unified",
+        xaxis_title="",
+        yaxis_title="COP",
+    )
+    st.plotly_chart(fig_l, use_container_width=True)
+
+st.caption("Ahorro simple = aportes acumulados sin inversión (sin rentabilidad). Promedio 4 activos = referencia visual, no es un portafolio real.")
+
+
+# -------------------------
+# Tabla KPI con sombreado (mejor/peor + MaxDD + Vol)
+# -------------------------
+st.subheader("KPIs por activo (DCA)")
+
+st.markdown(
+    f"""
+**Cómo leer esta tabla (sin enredarse):**
+- **Ganancia (%)**: qué tanto crecieron tus aportes (resultado DCA).
+- **CAGR aprox**: crecimiento anual compuesto (solo si el rango es largo).
+- **Vol anual**: qué tan “movido” fue el camino (más = más incertidumbre).
+- **MaxDD**: peor caída desde un máximo (más negativo = peor susto).
+- **% meses +**: proporción de meses con retorno positivo.
+
+**Horizonte del análisis:** {n_months} meses (~{years:.1f} años).  
+*CAGR se muestra si ≥ {MIN_YEARS_FOR_CAGR} años. Vol si ≥ {MIN_MONTHS_FOR_VOL} meses.*
+"""
+)
+
+# Trabajamos SIEMPRE con numérico para estilos
+kpi_display = kpi.copy()
+
+# Orden recomendado para lectura rápida
+kpi_display = kpi_display.sort_values("Ganancia (%)", ascending=False).reset_index(drop=True)
+
+def _norm_01(s: pd.Series) -> pd.Series:
+    s = pd.to_numeric(s, errors="coerce")
+    s = s.replace([np.inf, -np.inf], np.nan)
+    if s.dropna().empty:
+        return s
+    mn, mx = s.min(), s.max()
+    if pd.isna(mn) or pd.isna(mx) or mx == mn:
+        return pd.Series(1.0, index=s.index)
+    return (s - mn) / (mx - mn)
+
+def style_kpi(df_: pd.DataFrame) -> pd.DataFrame:
+    styles = pd.DataFrame("", index=df_.index, columns=df_.columns)
+
+    # indices de mejor/peor por Ganancia (%)
+    g = pd.to_numeric(df_["Ganancia (%)"], errors="coerce")
+    best_idx = g.idxmax() if g.dropna().shape[0] else None
+    worst_idx = g.idxmin() if g.dropna().shape[0] else None
+
+    # --- Resaltar fila completa mejor/peor (sutil) ---
+    if best_idx is not None:
+        styles.loc[best_idx, :] += "border: 1px solid rgba(46,204,113,0.45);"
+    if worst_idx is not None:
+        styles.loc[worst_idx, :] += "border: 1px solid rgba(231,76,60,0.40);"
+
+    # --- Ganancia (%) por signo (verde/rojo con intensidad) ---
+    pos = g[g >= 0].dropna()
+    neg = g[g < 0].dropna()
+
+    if len(pos) > 0:
+        pos_norm = _norm_01(pos)
+        for i, v in pos_norm.items():
+            alpha = 0.10 + 0.25 * float(v)  # 0.10..0.35
+            fw = "700" if (best_idx is not None and i == best_idx) else "400"
+            styles.loc[i, "Ganancia (%)"] += f"background-color: rgba(46, 204, 113, {alpha}); font-weight:{fw};"
+
+    if len(neg) > 0:
+        magn = (-neg)  # magnitud del negativo
+        neg_norm = _norm_01(magn)
+        for i, v in neg_norm.items():
+            alpha = 0.10 + 0.25 * float(v)
+            fw = "700" if (worst_idx is not None and i == worst_idx) else "400"
+            styles.loc[i, "Ganancia (%)"] += f"background-color: rgba(231, 76, 60, {alpha}); font-weight:{fw};"
+
+    # --- MaxDD (ámbar por magnitud |dd|) ---
+    dd = pd.to_numeric(df_["MaxDD"], errors="coerce")
+    dd_magn = dd.abs()
+    dd_norm = _norm_01(dd_magn)
+    for i, v in dd_norm.dropna().items():
+        alpha = 0.08 + 0.22 * float(v)  # más suave
+        styles.loc[i, "MaxDD"] += f"background-color: rgba(243, 156, 18, {alpha});"
+
+    # --- Vol anual (gris-azulado suave por nivel) ---
+    vol = pd.to_numeric(df_["Vol anual"], errors="coerce")
+    vol_norm = _norm_01(vol)
+    for i, v in vol_norm.dropna().items():
+        alpha = 0.06 + 0.18 * float(v)
+        styles.loc[i, "Vol anual"] += f"background-color: rgba(52, 152, 219, {alpha});"
+
+    return styles
+
+# Styler (sobre numérico)
+styler = (
+    kpi_display.style
+    .apply(style_kpi, axis=None)
+    .format({
+        "Valor final (COP)": lambda x: fmt_int_es(x),
+        "Aportes (COP)": lambda x: fmt_int_es(x),
+        "Ganancia (COP)": lambda x: fmt_int_es(x),
+        "Ganancia (%)": lambda x: fmt_pct_es(x, dec=1),
+        "CAGR aprox": lambda x: fmt_pct_es(x, dec=2) if pd.notna(x) else "—",
+        "Vol anual": lambda x: fmt_pct_es(x, dec=2) if pd.notna(x) else "—",
+        "MaxDD": lambda x: fmt_pct_es(x, dec=1) if pd.notna(x) else "—",
+        "% meses +": lambda x: fmt_pct_es(x, dec=1) if pd.notna(x) else "—",
+    })
+)
+
+st.dataframe(styler, use_container_width=True)
+
+st.caption(
+    "Nota: esto resume el resultado del DCA en el rango elegido. "
+    "En ventanas cortas, algunas métricas (CAGR/Vol) se ocultan para no mostrar números engañosos."
+)
+
+
+# -------------------------
+# Detalle de simulación (limpio, explicado y formateado ES)
+# -------------------------
+with st.expander("Detalle de simulación (elige un activo)"):
+    pick = st.selectbox("Activo", options=[sp["name"] for sp in specs])
+
+    sim_df = sims[pick].copy()
+
+    st.markdown(
+        "Aquí ves el **detalle de las 24 últimas compras mensuales (DCA)**: "
+        "cómo se convierte el aporte, cuántas unidades se compran y cómo evoluciona el valor acumulado."
+    )
+
+    # Columnas a mostrar (ordenadas y útiles)
+    show_cols = [
+        "date",
+        "price",
+        "trm",
+        "contrib_cop",
+        "contrib_asset",
+        "units_bought",
+        "units",
+        "value_asset",
+        "value_cop",
+        "contrib_cop_cum",
+    ]
+    show_cols = [c for c in show_cols if c in sim_df.columns]
+
+    view = sim_df[show_cols].tail(24).copy()
+
+    # Date sin hora
+    if "date" in view.columns:
+        view["date"] = pd.to_datetime(view["date"], errors="coerce").dt.date
+
+    # ---------- Formato ES ----------
+    def _fmt_es_num(x, dec: int = 2) -> str:
+        if x is None or pd.isna(x):
+            return "—"
+        s = f"{float(x):,.{dec}f}"
+        return s.replace(",", "X").replace(".", ",").replace("X", ".")
+
+    def _fmt_es_int(x) -> str:
+        if x is None or pd.isna(x):
+            return "—"
+        return f"{float(x):,.0f}".replace(",", ".")
+
+    def _fmt_es_6(x) -> str:
+        if x is None or pd.isna(x):
+            return "—"
+        return _fmt_es_num(x, dec=6)
+
+    # Mapa de formatos por columna
+    fmt_map = {}
+
+    if "price" in view.columns:
+        fmt_map["price"] = (lambda v: _fmt_es_num(v, 2))     # 2 dec
+    if "trm" in view.columns:
+        fmt_map["trm"] = (lambda v: _fmt_es_num(v, 2))       # 2 dec
+
+    if "contrib_cop" in view.columns:
+        fmt_map["contrib_cop"] = _fmt_es_int                # COP: entero
+    if "contrib_cop_cum" in view.columns:
+        fmt_map["contrib_cop_cum"] = _fmt_es_int            # COP acumulado: entero
+
+    # ✅ Siempre con 2 decimales (como pediste)
+    if "contrib_asset" in view.columns:
+        fmt_map["contrib_asset"] = (lambda v: _fmt_es_num(v, 2))
+    if "value_asset" in view.columns:
+        fmt_map["value_asset"] = (lambda v: _fmt_es_num(v, 2))
+    if "value_cop" in view.columns:
+        fmt_map["value_cop"] = (lambda v: _fmt_es_num(v, 2))
+
+    # Unidades: alta precisión para no “aplanar”
+    if "units_bought" in view.columns:
+        fmt_map["units_bought"] = _fmt_es_6
+    if "units" in view.columns:
+        fmt_map["units"] = _fmt_es_6
+
+    # Mostrar tabla con estilos/formatos
+    styler = view.style.format(fmt_map)
+    st.dataframe(styler, use_container_width=True)
+
+    st.markdown(
+        """
+**¿Qué significa cada columna?**
+
+- **date**: fecha fin de mes (momento de la compra).
+- **price**: precio del activo ese mes (COP para COLCAP, USD para ETFs).
+- **trm**: TRM del mes (COP/USD).
+- **contrib_cop**: aporte mensual fijo en COP.
+- **contrib_asset**: aporte en moneda del activo (ETFs: COP ÷ TRM).
+- **units_bought**: unidades compradas ese mes.
+- **units**: unidades acumuladas.
+- **value_asset**: valor del portafolio en moneda del activo.
+- **value_cop**: valor del portafolio expresado en COP.
+- **contrib_cop_cum**: aportes acumulados en COP.
+"""
+    )
+
+
+
+
+
+
+
+# ----------------------------------------------------------
+# ----------------------------------------------------------
+# ----------------------------- 4_Riesgo_Drawdowns.py
+# ----------------------------------------------------------
+# ----------------------------------------------------------
+
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT))
+
+import numpy as np
+import pandas as pd
+import streamlit as st
+import plotly.express as px
+
+from src.app_state import sidebar_controls
+from src.utils_fmt import format_es_number, format_date_yyyy_mm
+from src.ui_cards import inject_kpi_cards_css, kpi_card_html, render_kpi_cards
+from src.theme import KPI_ACTIVE_COLORS as COLORS
+
+
+# -----------------------------
+# Helpers de riesgo
+# -----------------------------
+def _to_numeric(s: pd.Series) -> pd.Series:
+    return pd.to_numeric(s, errors="coerce")
+
+
+def _monthly_returns(price: pd.Series) -> pd.Series:
+    p = _to_numeric(price)
+    r = p.pct_change()
+    return r
+
+
+def _drawdown(price: pd.Series) -> pd.Series:
+    p = _to_numeric(price)
+    peak = p.cummax()
+    dd = p / peak - 1.0
+    return dd
+
+
+def _ann_vol_from_monthly(r: pd.Series) -> float:
+    r = _to_numeric(r).dropna()
+    if len(r) < 24:
+        return np.nan
+    return float(r.std(ddof=0) * np.sqrt(12))
+
+
+def _cagr(price: pd.Series) -> float:
+    p = _to_numeric(price).dropna()
+    if len(p) < 36:
+        return np.nan
+    years = (p.index[-1] - p.index[0]).days / 365.25
+    if years <= 0:
+        return np.nan
+    return float((p.iloc[-1] / p.iloc[0]) ** (1 / years) - 1)
+
+
+def _pct_months_positive(r: pd.Series) -> float:
+    r = _to_numeric(r).dropna()
+    if len(r) < 6:
+        return np.nan
+    return float((r > 0).mean() * 100)
+
+
+def _worst_month(r: pd.Series) -> float:
+    r = _to_numeric(r).dropna()
+    if len(r) < 6:
+        return np.nan
+    return float(r.min() * 100)
+
+
+def _max_drawdown(dd: pd.Series) -> float:
+    d = _to_numeric(dd).dropna()
+    if len(d) < 6:
+        return np.nan
+    return float(d.min() * 100)
+
+
+# -----------------------------
+# Page
+# -----------------------------
+st.set_page_config(page_title="4 Riesgo y Drawdowns", layout="wide")
+st.title("4) Riesgo y Drawdowns (caídas desde máximos)")
+
+df, selected_assets = sidebar_controls(default_source="pkl", allow_asset_select=True)
+
+required = {"date", "trm_cop"}
+missing = required - set(df.columns)
+if missing:
+    st.error(f"Faltan columnas mínimas en el dataset: {sorted(list(missing))}")
+    st.stop()
+
+df = df.copy()
+df["date"] = pd.to_datetime(df["date"]).dt.to_period("M").dt.to_timestamp("M")
+df = df.sort_values("date").reset_index(drop=True)
+
+# -----------------------------
+# Selector: moneda de análisis
+# -----------------------------
+st.markdown(
+    """
+**Idea clave:** “Riesgo” aquí se mide como caídas desde máximos (**drawdowns**) y variabilidad de retornos.
+- En **COP**, los ETFs reflejan también el impacto de la **TRM**.
+- En **USD**, ves el comportamiento “puro” del ETF (sin TRM).
+"""
+)
+
+mode = st.radio(
+    "Moneda de análisis",
+    options=["COP (incluye TRM)", "USD (solo ETFs)"],
+    index=0,
+    horizontal=True,
+)
+
+# -----------------------------
+# Armar precios comparables
+# -----------------------------
+asset_map = {
+    "colcap": ("COLCAP", "colcap"),
+    "voo_usd": ("VOO", "voo_usd"),
+    "vti_usd": ("VTI", "vti_usd"),
+    "vt_usd": ("VT", "vt_usd"),
+}
+
+if not selected_assets:
+    selected_assets = ["colcap", "voo_usd", "vti_usd", "vt_usd"]
+
+labels = []
+price_cols = []
+
+for a in selected_assets:
+    if a not in asset_map:
+        continue
+    lab, col = asset_map[a]
+    labels.append(lab)
+    price_cols.append(col)
+
+if mode.startswith("USD"):
+    # En USD solo tiene sentido para ETFs
+    keep = [(lab, col) for lab, col in zip(labels, price_cols) if col.endswith("_usd")]
+    if not keep:
+        st.warning("En modo USD solo se pueden analizar ETFs (VOO/VTI/VT). Selecciona al menos uno.")
+        st.stop()
+    labels, price_cols = zip(*keep)
+    labels, price_cols = list(labels), list(price_cols)
+
+# Construir DF de precios finales (COP o USD)
+px_df = pd.DataFrame({"date": df["date"]})
+
+if mode.startswith("COP"):
+    # COLCAP ya está en COP; ETFs: USD * TRM
+    trm = _to_numeric(df["trm_cop"])
+    for lab, col in zip(labels, price_cols):
+        s = _to_numeric(df[col])
+        if col.endswith("_usd"):
+            px_df[lab] = s * trm
+        else:
+            px_df[lab] = s
+else:
+    # USD (solo ETFs)
+    for lab, col in zip(labels, price_cols):
+        px_df[lab] = _to_numeric(df[col])
+
+px_df = px_df.dropna(subset=labels, how="all").copy()
+
+# -----------------------------
+# KPIs cards (por activo)
+# -----------------------------
+inject_kpi_cards_css()
+
+cards = []
+kpi_rows = []
+
+for lab in labels:
+    p = px_df.set_index("date")[lab].dropna()
+    r = _monthly_returns(p)
+    dd = _drawdown(p)
+
+    maxdd = _max_drawdown(dd)
+    vol = _ann_vol_from_monthly(r) * 100 if pd.notna(_ann_vol_from_monthly(r)) else np.nan
+    cagr = _cagr(p) * 100 if pd.notna(_cagr(p)) else np.nan
+    pos = _pct_months_positive(r)
+    worst = _worst_month(r)
+
+    # KPI card: enfoque simple para no técnico
+    color = COLORS.get(lab, "#999999")
+    main = f"MaxDD: <b>{format_es_number(maxdd, 1)}%</b>" if pd.notna(maxdd) else "MaxDD: <b>—</b>"
+    sub = ""
+    if pd.notna(worst):
+        sub = f"Peor mes: <b>{format_es_number(worst, 1)}%</b>"
+    else:
+        sub = "Peor mes: <b>—</b>"
+
+    cards.append(kpi_card_html(lab, main, sub, color))
+
+    kpi_rows.append(
+        {
+            "Activo": lab,
+            "Max Drawdown (%)": maxdd,
+            "Vol anual (%)": vol,
+            "CAGR (%)": cagr,
+            "% Meses positivos": pos,
+            "Peor mes (%)": worst,
+        }
+    )
+
+render_kpi_cards(cards)
+
+st.caption(
+    f"Rango: **{format_date_yyyy_mm(px_df['date'].min())} → {format_date_yyyy_mm(px_df['date'].max())}** · "
+    f"Moneda: **{mode.split(' ')[0]}**"
+)
+
+# -----------------------------
+# Gráfica 1: Drawdowns en el tiempo
+# -----------------------------
+st.markdown(
+    """
+### Drawdown en el tiempo
+**Cómo leerla:** 0% = en máximo histórico.  
+-10% significa “estoy 10% por debajo del máximo alcanzado hasta ese momento”.
+"""
+)
+
+dd_df = px_df.set_index("date").copy()
+for lab in labels:
+    dd_df[lab] = _drawdown(dd_df[lab]) * 100
+
+dd_long = dd_df.reset_index().melt(id_vars=["date"], value_vars=labels, var_name="Activo", value_name="Drawdown (%)")
+
+fig1 = px.line(
+    dd_long,
+    x="date",
+    y="Drawdown (%)",
+    color="Activo",
+    title="Drawdowns (%) — caídas desde máximos",
+    color_discrete_map=COLORS,
+)
+fig1.update_layout(
+    hovermode="x unified",
+    xaxis_title="",
+    margin=dict(l=10, r=10, t=60, b=10),
+    legend=dict(orientation="v", yanchor="top", y=1, xanchor="left", x=1.02),
+)
+fig1.update_traces(hovertemplate="%{fullData.name}: %{y:,.1f}%<extra></extra>")
+fig1.update_xaxes(hoverformat="%Y-%m")
+st.plotly_chart(fig1, use_container_width=True)
+
+
+# -----------------------------
+# Gráfica 2: Max Drawdown por activo (barras)
+# -----------------------------
+st.markdown(
+    """
+### ¿Cuál fue la peor caída de cada activo?
+Esta gráfica resume el **peor drawdown** del periodo por activo.
+"""
+)
+
+kpi_df = pd.DataFrame(kpi_rows).sort_values("Max Drawdown (%)")
+
+fig2 = px.bar(
+    kpi_df,
+    x="Max Drawdown (%)",
+    y="Activo",
+    orientation="h",
+    title="Max Drawdown por activo (%)",
+    color="Activo",
+    color_discrete_map=COLORS,
+    text="Max Drawdown (%)",   # 👈 etiqueta
+)
+
+fig2.update_layout(
+    margin=dict(l=10, r=10, t=60, b=10),
+    showlegend=False,
+)
+
+# Formato de etiquetas y hover
+fig2.update_traces(
+    texttemplate="%{x:.1f}%",        # -35.4%
+    textposition="outside",          # fuera de la barra
+    cliponaxis=False,                # que no se corte
+    hovertemplate="%{y}: %{x:,.1f}%<extra></extra>",
+)
+
+# Un poco de espacio extra a la derecha para que quepan las etiquetas
+fig2.update_xaxes(range=[
+    kpi_df["Max Drawdown (%)"].min() * 1.1,
+    0
+])
+
+st.plotly_chart(fig2, use_container_width=True)
+
+
+# -----------------------------
+# Gráfica 3: Distribución de retornos mensuales (boxplot)
+# -----------------------------
+st.markdown(
+    """
+### ¿Cómo se comportan los retornos mensuales?
+No todo el riesgo se ve en una línea: aquí comparas la **dispersión** (variabilidad) de retornos mensuales.
+"""
+)
+
+ret_df = px_df.set_index("date")[labels].pct_change().dropna().reset_index()
+ret_long = ret_df.melt(id_vars=["date"], value_vars=labels, var_name="Activo", value_name="Retorno mensual")
+
+fig3 = px.box(
+    ret_long,
+    x="Activo",
+    y="Retorno mensual",
+    points="outliers",
+    title="Distribución de retornos mensuales",
+    color="Activo",
+    color_discrete_map=COLORS,
+)
+fig3.update_layout(margin=dict(l=10, r=10, t=60, b=10), showlegend=False)
+fig3.update_traces(hovertemplate="%{x}: %{y:,.2%}<extra></extra>")
+st.plotly_chart(fig3, use_container_width=True)
+
+
+# -----------------------------
+# Tabla resumen (para lectura rápida)
+# -----------------------------
+st.markdown("### Tabla resumen de riesgo")
+st.caption("Reglas: Vol anual requiere ≥ 24 meses. CAGR requiere ≥ 36 meses.")
+
+tbl = kpi_df.copy()
+
+# Asegurar numéricos
+num_cols = ["Max Drawdown (%)", "Vol anual (%)", "CAGR (%)", "% Meses positivos", "Peor mes (%)"]
+for c in num_cols:
+    if c in tbl.columns:
+        tbl[c] = pd.to_numeric(tbl[c], errors="coerce")
+
+styler = (
+    tbl.style
+    # Rojo en MaxDD (más negativo = peor = más rojo)
+    .background_gradient(
+        subset=["Max Drawdown (%)"],
+        cmap="Reds",
+        vmin=float(tbl["Max Drawdown (%)"].min()),
+        vmax=0.0
+    )
+    # Verde en % meses positivos (más alto = mejor = más verde)
+    .background_gradient(
+        subset=["% Meses positivos"],
+        cmap="Greens",
+        vmin=0.0,
+        vmax=100.0
+    )
+    # Formato a porcentaje con ES
+    .format({
+        "Max Drawdown (%)": lambda x: f"{format_es_number(x, 1)}%" if pd.notna(x) else "",
+        "Vol anual (%)": lambda x: f"{format_es_number(x, 1)}%" if pd.notna(x) else "",
+        "CAGR (%)": lambda x: f"{format_es_number(x, 1)}%" if pd.notna(x) else "",
+        "% Meses positivos": lambda x: f"{format_es_number(x, 1)}%" if pd.notna(x) else "",
+        "Peor mes (%)": lambda x: f"{format_es_number(x, 1)}%" if pd.notna(x) else "",
+    })
+)
+
+st.dataframe(styler, use_container_width=True)
+
+
+with st.expander("Notas (simple)"):
+    st.markdown(
+        """
+- **Drawdown**: cuánto cae un activo desde su máximo previo.
+- **Max Drawdown**: la peor caída del periodo (sirve para medir “dolor o tu posible tolerancia a perder”).
+- **Boxplot**: te muestra qué tan “volátil” es cada activo en sus retornos mensuales.
+- En modo **COP**, los ETFs incluyen el efecto TRM: eso puede aumentar o reducir riesgo.
+"""
+    )
+
+
+
+
+
+
+
+
+
+
+# ----------------------------------------------------------
+# ----------------------------------------------------------
+# --------------------------  5_TRM_vs_COLCAP.py
+# ----------------------------------------------------------
+# ----------------------------------------------------------
+
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT))
+
+import numpy as np
+import pandas as pd
+import streamlit as st
+import plotly.express as px
+import plotly.graph_objects as go
+
+from src.app_state import sidebar_controls
+from src.utils_fmt import format_es_number, format_date_yyyy_mm
+from src.ui_cards import inject_kpi_cards_css, kpi_card_html, render_kpi_cards
+from src.theme import ASSET_COLORS
+
+
+# -----------------------------
+# Helpers
+# -----------------------------
+def _to_num(s: pd.Series) -> pd.Series:
+    return pd.to_numeric(s, errors="coerce")
+
+
+def _base100(s: pd.Series) -> pd.Series:
+    s = _to_num(s)
+    first = s.dropna().iloc[0] if s.dropna().shape[0] else np.nan
+    return (s / first) * 100
+
+
+def _pct_change(s: pd.Series, periods: int = 1) -> pd.Series:
+    s = _to_num(s)
+    return s.pct_change(periods=periods)
+
+
+def _safe_corr(a: pd.Series, b: pd.Series) -> float:
+    x = _to_num(a)
+    y = _to_num(b)
+    tmp = pd.concat([x, y], axis=1).dropna()
+    if len(tmp) < 6:
+        return np.nan
+    return float(tmp.iloc[:, 0].corr(tmp.iloc[:, 1]))
+
+
+def _linfit(x: np.ndarray, y: np.ndarray):
+    """y = m*x + c"""
+    if len(x) < 6:
+        return np.nan, np.nan
+    m, c = np.polyfit(x, y, 1)
+    return float(m), float(c)
+
+
+# -----------------------------
+# Page
+# -----------------------------
+st.set_page_config(page_title="5 TRM vs COLCAP", layout="wide")
+st.title("5) TRM vs COLCAP: ¿cómo se relacionan?")
+
+df, _ = sidebar_controls(default_source="pkl", allow_asset_select=False)
+
+required = {"date", "trm_cop", "colcap"}
+missing = required - set(df.columns)
+if missing:
+    st.error(f"Faltan columnas en el dataset: {sorted(list(missing))}")
+    st.stop()
+
+df = df.copy()
+df["date"] = pd.to_datetime(df["date"]).dt.to_period("M").dt.to_timestamp("M")
+df = df.sort_values("date").reset_index(drop=True)
+
+df["trm"] = _to_num(df["trm_cop"])
+df["colcap"] = _to_num(df["colcap"])
+
+# Retornos mensuales (%)
+df["r_trm"] = _pct_change(df["trm"], 1) * 100
+df["r_colcap"] = _pct_change(df["colcap"], 1) * 100
+
+# YoY (%)
+df["yoy_trm"] = _pct_change(df["trm"], 12) * 100
+df["yoy_colcap"] = _pct_change(df["colcap"], 12) * 100
+
+# -----------------------------
+# Narrativa simple
+# -----------------------------
+st.markdown(
+    """
+**Idea clave:** el COLCAP está en COP y la TRM refleja el valor del dólar en COP.  
+A veces se mueven en direcciones opuestas, a veces no: **depende del periodo** y del contexto económico.
+
+En esta página miramos la relación de dos formas:
+- **Comparación en el tiempo** (Base 100)
+- **Relación estadística simple** (retornos mensuales)
+"""
+)
+
+# -----------------------------
+# KPIs (tarjetas)
+# -----------------------------
+inject_kpi_cards_css()
+
+last = df.dropna(subset=["trm", "colcap"]).iloc[-1]
+first = df.dropna(subset=["trm", "colcap"]).iloc[0]
+
+start = df["date"].min()
+end = df["date"].max()
+
+# Cambio total en el rango
+trm_total = (last["trm"] / first["trm"] - 1) * 100
+colcap_total = (last["colcap"] / first["colcap"] - 1) * 100
+
+# Correlación retornos mensuales
+corr_m = _safe_corr(df["r_trm"], df["r_colcap"])
+
+# “Beta” simple: regresión colcap vs trm (retornos mensuales)
+tmp = df[["r_trm", "r_colcap"]].dropna().copy()
+m, c = _linfit(tmp["r_trm"].values, tmp["r_colcap"].values)  # m ~ sensibilidad (beta aprox)
+
+cards = [
+    kpi_card_html(
+        "TRM (cambio total)",
+        f"<b>{format_es_number(trm_total, 1)}%</b>",
+        f"Rango: {format_date_yyyy_mm(start)} → {format_date_yyyy_mm(end)}",
+        ASSET_COLORS.get("TRM", "#ff7f0e"),
+    ),
+    kpi_card_html(
+        "COLCAP (cambio total)",
+        f"<b>{format_es_number(colcap_total, 1)}%</b>",
+        "Rendimiento nominal del índice (sin inflación).",
+        ASSET_COLORS.get("COLCAP", "#1f77b4"),
+    ),
+    kpi_card_html(
+        "Correlación (mensual)",
+        f"<b>{format_es_number(corr_m, 2) if pd.notna(corr_m) else '—'}</b>",
+        "Entre retornos mensuales TRM y COLCAP.",
+        "#E99922",
+    ),
+    kpi_card_html(
+        "Sensibilidad (beta aprox)",
+        f"<b>{format_es_number(m, 2) if pd.notna(m) else '—'}</b>",
+        "Pendiente: COLCAP vs TRM (retornos mensuales).",
+        "#CA26F3",
+    ),
+]
+
+render_kpi_cards(cards)
+st.caption(f"Periodo seleccionado: **{format_date_yyyy_mm(start)} → {format_date_yyyy_mm(end)}**")
+
+# -----------------------------
+# Gráfica 1: Base100 (líneas) — comparación relativa
+# -----------------------------
+st.markdown(
+    """
+### Comparación relativa (Base 100)
+**Cómo leerla:** Base 100 pone ambas series en el mismo punto inicial para comparar “quién se movió más”.
+"""
+)
+
+b = df[["date", "trm", "colcap"]].dropna().copy()
+b["TRM"] = _base100(b["trm"])
+b["COLCAP"] = _base100(b["colcap"])
+
+b_long = b[["date", "TRM", "COLCAP"]].melt(
+    id_vars=["date"], var_name="Serie", value_name="Base100"
+)
+
+color_map = {
+    "TRM": ASSET_COLORS.get("TRM", "#ff7f0e"),
+    "COLCAP": ASSET_COLORS.get("COLCAP", "#1f77b4"),
+}
+
+fig1 = px.line(
+    b_long,
+    x="date",
+    y="Base100",
+    color="Serie",
+    title="Base 100: TRM vs COLCAP",
+    labels={"Base100": "Base 100"},
+    color_discrete_map=color_map,
+)
+fig1.update_layout(
+    hovermode="x unified",
+    xaxis_title="",
+    margin=dict(l=10, r=10, t=60, b=10),
+    legend=dict(orientation="v", yanchor="top", y=1, xanchor="left", x=1.02),
+)
+fig1.update_traces(hovertemplate="%{fullData.name}: %{y:,.2f}<extra></extra>")
+fig1.update_xaxes(hoverformat="%Y-%m")
+st.plotly_chart(fig1, use_container_width=True)
+
+# -----------------------------
+# Gráfica 2: Dispersión (retornos mensuales) + cuadrantes
+# -----------------------------
+st.markdown(
+    """
+### Relación mensual (dispersión)
+Cada punto es un mes:
+- Eje X: retorno mensual TRM
+- Eje Y: retorno mensual COLCAP
+
+Los cuadrantes ayudan a ver meses donde suben/bajan al mismo tiempo.
+"""
+)
+
+sc = df[["date", "r_trm", "r_colcap"]].dropna().copy()
+
+fig2 = px.scatter(
+    sc,
+    x="r_trm",
+    y="r_colcap",
+    title="Relación mensual: variación TRM vs variación COLCAP",
+    labels={
+        "r_trm": "Variación mensual TRM (%)",
+        "r_colcap": "Variación mensual COLCAP (%)",
+    },
+)
+
+fig2.update_layout(margin=dict(l=10, r=10, t=60, b=10))
+
+# Mostrar el mes en el tooltip (y formato claro)
+fig2.update_traces(
+    hovertemplate="Mes: %{customdata[0]}<br>TRM: %{x:,.2f}%<br>COLCAP: %{y:,.2f}%<extra></extra>",
+    customdata=sc[["date"]].assign(date=lambda d: d["date"].dt.strftime("%Y-%m")).values
+)
+
+# Línea 0 (cuadrantes)
+fig2.add_vline(x=0, line_width=1, line_dash="dot", opacity=0.6)
+fig2.add_hline(y=0, line_width=1, line_dash="dot", opacity=0.6)
+
+# Línea de tendencia simple (manual)
+x = sc["r_trm"].values
+y = sc["r_colcap"].values
+m2, c2 = _linfit(x, y)
+if pd.notna(m2):
+    xline = np.array([x.min(), x.max()])
+    yline = m2 * xline + c2
+    fig2.add_trace(
+        go.Scatter(
+            x=xline,
+            y=yline,
+            mode="lines",
+            name="Tendencia",
+            line=dict(dash="dash"),
+            hovertemplate="Tendencia<extra></extra>",
+        )
+    )
+
+st.plotly_chart(fig2, use_container_width=True)
+
+# -----------------------------
+# Gráfica 3: Barras (retorno anual) TRM vs COLCAP
+# -----------------------------
+st.markdown(
+    """
+### Retorno anual (barras)
+Esto resume “año a año” para evitar ruido mensual.
+"""
+)
+
+yr = df[["date", "trm", "colcap"]].dropna().copy()
+yr["year"] = yr["date"].dt.year
+
+# usamos último valor de cada año (fin de año disponible)
+yr_end = yr.groupby("year", as_index=False).last()
+
+yr_end["TRM"] = _pct_change(yr_end["trm"], 1) * 100
+yr_end["COLCAP"] = _pct_change(yr_end["colcap"], 1) * 100
+
+bars = yr_end[["year", "TRM", "COLCAP"]].dropna().copy()
+bars_long = bars.melt(id_vars=["year"], var_name="Serie", value_name="Variación anual (%)")
+
+bar_colors = {
+    "TRM": ASSET_COLORS.get("TRM", "#ff7f0e"),
+    "COLCAP": ASSET_COLORS.get("COLCAP", "#1f77b4"),
+}
+
+fig3 = px.bar(
+    bars_long,
+    x="year",
+    y="Variación anual (%)",
+    color="Serie",
+    barmode="group",
+    title="Variación anual (%): TRM vs COLCAP",
+    color_discrete_map=bar_colors,
+)
+fig3.update_xaxes(title_text="") #borrar
+fig3.update_traces(hovertemplate="%{fullData.name}: %{y:,.1f}%<extra></extra>")
+st.plotly_chart(fig3, use_container_width=True)
+
+# -----------------------------
+# Gráfica 4: Histogramas separados (retornos mensuales) con colores fijos
+# -----------------------------
+st.markdown(
+    """
+### Distribución de retornos mensuales
+Estos histogramas muestran qué tan frecuentes son meses “buenos” y “malos”.
+Más dispersión = más volatilidad.
+"""
+)
+
+h = df[["r_trm", "r_colcap"]].dropna().copy()
+
+colA, colB = st.columns(2)
+
+with colA:
+    fig4a = px.histogram(
+        h,
+        x="r_trm",
+        nbins=30,
+        title="TRM",
+        labels={"r_trm": "Variación mensual TRM (%)"},
+        color_discrete_sequence=[ASSET_COLORS.get("TRM", "#ff7f0e")],
+    )
+    fig4a.update_yaxes(title_text="Frecuencia")
+    fig4a.update_layout(margin=dict(l=10, r=10, t=60, b=10), showlegend=False)
+    fig4a.update_traces(hovertemplate="TRM: %{x:,.2f}%<br>Frecuencia: %{y}<extra></extra>")
+    st.plotly_chart(fig4a, use_container_width=True)
+
+with colB:
+    fig4b = px.histogram(
+        h,
+        x="r_colcap",
+        nbins=30,
+        title="COLCAP",
+        labels={"r_colcap": "Variación mensual COLCAP (%)"},
+        color_discrete_sequence=[ASSET_COLORS.get("COLCAP", "#1f77b4")],
+    )
+    fig4b.update_yaxes(title_text="Frecuencia")
+    fig4b.update_layout(margin=dict(l=10, r=10, t=60, b=10), showlegend=False)
+    fig4b.update_traces(hovertemplate="COLCAP: %{x:,.2f}%<br>Frecuencia: %{y}<extra></extra>")
+    st.plotly_chart(fig4b, use_container_width=True)
+
+
+# -----------------------------
+# Tabla (últimos 24 meses) con texto verde/rojo en variaciones
+# -----------------------------
+st.markdown("### Detalle (últimos 24 meses)")
+st.caption("Son las **24 últimas observaciones mensuales** del rango seleccionado.")
+
+tail = df[["date", "trm", "colcap", "r_trm", "r_colcap"]].tail(24).copy()
+tail["Mes"] = tail["date"].apply(format_date_yyyy_mm)
+
+tbl = pd.DataFrame({
+    "Mes": tail["Mes"],
+    "TRM": pd.to_numeric(tail["trm"], errors="coerce"),
+    "COLCAP": pd.to_numeric(tail["colcap"], errors="coerce"),
+    "TRM variación mensual (%)": pd.to_numeric(tail["r_trm"], errors="coerce"),
+    "COLCAP variación mensual (%)": pd.to_numeric(tail["r_colcap"], errors="coerce"),
+}).reset_index(drop=True)
+
+def _color_sign(v):
+    if pd.isna(v):
+        return ""
+    return "color: #2ca02c; font-weight: 700;" if v >= 0 else "color: #d62728; font-weight: 700;"
+
+styler = (
+    tbl.style
+    .applymap(_color_sign, subset=["TRM variación mensual (%)", "COLCAP variación mensual (%)"])
+    .format({
+        "TRM": lambda x: format_es_number(x, 0) if pd.notna(x) else "",
+        "COLCAP": lambda x: format_es_number(x, 1) if pd.notna(x) else "",
+        "TRM variación mensual (%)": lambda x: f"{format_es_number(x, 2)}%" if pd.notna(x) else "",
+        "COLCAP variación mensual (%)": lambda x: f"{format_es_number(x, 2)}%" if pd.notna(x) else "",
+    })
+    .hide(axis="index")
+)
+
+st.dataframe(styler, use_container_width=True)
+
+#Notas
+with st.expander("Notas (simple)"):
+    st.markdown(
+        """
+- Esto **no** prueba causalidad. Solo muestra relación estadística en el periodo seleccionado.
+- La correlación puede cambiar mucho según el rango (por eso el selector temporal importa).
+- Si quieres conectar esto con “invertir en ETFs”, la Page DCA y la Page de Curiosidades muestran el efecto TRM sobre inversión internacional.
+"""
+    )
+
+
+
+
+
+
+
+
+
+# ----------------------------------------------------------
+# ----------------------------------------------------------
+# ----------------------------- 6_Heatmap_Retornos.py
+# ----------------------------------------------------------
+# ----------------------------------------------------------
+
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT))
+
+import numpy as np
+import pandas as pd
+import streamlit as st
+import plotly.express as px
+
+from src.app_state import sidebar_controls
+from src.ui_cards import inject_kpi_cards_css, kpi_card_html, render_kpi_cards
+from src.utils_fmt import format_es_number, format_date_yyyy_mm
+from src.theme import KPI_ACTIVE_COLORS as COLORS, ASSET_COLORS
+
+
+# -----------------------------
+# Helpers
+# -----------------------------
+def _to_num(s: pd.Series) -> pd.Series:
+    return pd.to_numeric(s, errors="coerce")
+
+
+def _monthly_returns(price: pd.Series) -> pd.Series:
+    p = _to_num(price)
+    return p.pct_change()
+
+
+def _ann_vol(r: pd.Series) -> float:
+    r = _to_num(r).dropna()
+    if len(r) < 24:
+        return np.nan
+    return float(r.std(ddof=0) * np.sqrt(12))
+
+
+def _pct_pos(r: pd.Series) -> float:
+    r = _to_num(r).dropna()
+    if len(r) < 6:
+        return np.nan
+    return float((r > 0).mean() * 100)
+
+
+def _best_month(r: pd.Series) -> float:
+    r = _to_num(r).dropna()
+    if len(r) < 6:
+        return np.nan
+    return float(r.max() * 100)
+
+
+def _worst_month(r: pd.Series) -> float:
+    r = _to_num(r).dropna()
+    if len(r) < 6:
+        return np.nan
+    return float(r.min() * 100)
+
+
+# -----------------------------
+# Page
+# -----------------------------
+st.set_page_config(page_title="6 Heatmap de retornos mensuales", layout="wide")
+st.title("6) Heatmap de retornos mensuales (rachas buenas y malas)")
+
+df, selected_assets = sidebar_controls(default_source="pkl", allow_asset_select=True)
+
+required = {"date", "trm_cop"}
+missing = required - set(df.columns)
+if missing:
+    st.error(f"Faltan columnas mínimas en el dataset: {sorted(list(missing))}")
+    st.stop()
+
+df = df.copy()
+df["date"] = pd.to_datetime(df["date"]).dt.to_period("M").dt.to_timestamp("M")
+df = df.sort_values("date").reset_index(drop=True)
+
+# Activos disponibles (como en el resto del app)
+ASSET_MAP = {
+    "colcap": ("COLCAP", "colcap"),
+    "voo_usd": ("VOO", "voo_usd"),
+    "vti_usd": ("VTI", "vti_usd"),
+    "vt_usd": ("VT", "vt_usd"),
+}
+
+if not selected_assets:
+    selected_assets = ["colcap", "voo_usd", "vti_usd", "vt_usd"]
+
+labels, cols = [], []
+for a in selected_assets:
+    if a in ASSET_MAP:
+        lab, col = ASSET_MAP[a]
+        labels.append(lab)
+        cols.append(col)
+
+# Selector didáctico (un activo a la vez para el heatmap)
+st.markdown(
+    """
+**Idea clave:** el rendimiento no es una línea “suave”.  
+Hay meses muy buenos y meses muy malos. El heatmap lo muestra claro, y por eso **aportar mes a mes (DCA)** suele ser más realista que “adivinar el mejor momento”.
+"""
+)
+
+choice = st.selectbox("Selecciona un activo para ver su heatmap", options=labels, index=0)
+choice_color = COLORS.get(choice, "#999999")
+
+# Precios en COP (para que sea coherente con el público colombiano)
+trm = _to_num(df["trm_cop"])
+price = None
+
+if choice == "COLCAP":
+    price = _to_num(df["colcap"])
+else:
+    # ETF USD -> COP
+    col = {"VOO": "voo_usd", "VTI": "vti_usd", "VT": "vt_usd"}[choice]
+    price = _to_num(df[col]) * trm
+
+tmp = pd.DataFrame({"date": df["date"], "price": price}).dropna().copy()
+tmp = tmp.sort_values("date")
+
+tmp["ret"] = _monthly_returns(tmp["price"]) * 100
+tmp = tmp.dropna(subset=["ret"]).copy()
+
+# -----------------------------
+# KPIs (cards)
+# -----------------------------
+inject_kpi_cards_css()
+
+vol = _ann_vol(tmp["ret"] / 100.0) * 100 if pd.notna(_ann_vol(tmp["ret"] / 100.0)) else np.nan
+pos = _pct_pos(tmp["ret"] / 100.0)
+best = _best_month(tmp["ret"] / 100.0)
+worst = _worst_month(tmp["ret"] / 100.0)
+
+cards = [
+    kpi_card_html(
+        f"{choice}: mejor mes",
+        (f"<b>{format_es_number(best, 1)}%</b>" if pd.notna(best) else "<b>—</b>"),
+        "Mayor retorno mensual del periodo.",
+        choice_color,
+    ),
+    kpi_card_html(
+        f"{choice}: peor mes",
+        (f"<b>{format_es_number(worst, 1)}%</b>" if pd.notna(worst) else "<b>—</b>"),
+        "Menor retorno mensual del periodo.",
+        choice_color,
+    ),
+    kpi_card_html(
+        f"{choice}: meses positivos",
+        (f"<b>{format_es_number(pos, 1)}%</b>" if pd.notna(pos) else "<b>—</b>"),
+        "Porcentaje de meses con retorno > 0.",
+        choice_color,
+    ),
+    kpi_card_html(
+        f"{choice}: volatilidad anual",
+        (f"<b>{format_es_number(vol, 1)}%</b>" if pd.notna(vol) else "<b>—</b>"),
+        "Estimación desde retornos mensuales (requiere ≥24 meses).",
+        choice_color,
+    ),
+]
+render_kpi_cards(cards)
+
+st.caption(
+    f"Rango: **{format_date_yyyy_mm(tmp['date'].min())} → {format_date_yyyy_mm(tmp['date'].max())}** · "
+    f"Moneda de análisis: **COP**"
+)
+
+# -----------------------------
+# Heatmap (años vs meses)
+# -----------------------------
+st.markdown(
+    """
+### Heatmap (retornos mensuales)
+**Cómo leerlo:** verde = mes positivo, rojo = mes negativo.  
+Esto ayuda a entender que invertir tiene **rachas**, no es crecimiento lineal.
+"""
+)
+
+hm = tmp.copy()
+hm["year"] = hm["date"].dt.year
+hm["month"] = hm["date"].dt.month
+
+month_names = {
+    1: "Ene", 2: "Feb", 3: "Mar", 4: "Abr", 5: "May", 6: "Jun",
+    7: "Jul", 8: "Ago", 9: "Sep", 10: "Oct", 11: "Nov", 12: "Dic",
+}
+hm["Mes"] = hm["month"].map(month_names)
+
+pivot = hm.pivot_table(index="year", columns="Mes", values="ret", aggfunc="mean")
+
+# asegurar orden meses
+ordered_months = ["Ene","Feb","Mar","Abr","May","Jun","Jul","Ago","Sep","Oct","Nov","Dic"]
+pivot = pivot.reindex(columns=ordered_months)
+
+# Convertir índice (años) a string para evitar decimales
+pivot.index = pivot.index.astype(str)
+
+fig1 = px.imshow(
+    pivot,
+    aspect="auto",
+    title=f"Heatmap de retornos mensuales — {choice} (COP)",
+    labels=dict(x="Mes", y="Año", color="Retorno mensual (%)"),
+    color_continuous_scale="RdYlGn",
+    zmin=-20, zmax=20,
+)
+
+# Forzar eje Y categórico (años sin decimales)
+fig1.update_yaxes(type="category")
+fig1.update_layout(margin=dict(l=10, r=10, t=60, b=10))
+st.plotly_chart(fig1, use_container_width=True)
+
+
+
+# -----------------------------
+# Gráfica 2: Retorno anual (barras con color por signo)
+# -----------------------------
+st.markdown(
+    """
+### Retorno anual por activo
+Las barras muestran el rendimiento **año a año**.
+- Color base: año positivo  
+- Rojo: año negativo  
+**Nota:** si el último año no está completo (no hay diciembre), se marca como “parcial”.
+"""
+)
+
+yy = tmp[["date", "price"]].dropna().copy()
+yy["year"] = yy["date"].dt.year
+
+# último dato disponible por año
+yy_end = yy.groupby("year", as_index=False).last()
+
+# retorno anual (fin de año vs fin de año anterior)
+yy_end["ret_anual"] = yy_end["price"].pct_change() * 100
+yy_end = yy_end.dropna(subset=["ret_anual"]).copy()
+
+# detectar si el último año está completo (diciembre)
+last_year = int(yy["year"].max())
+last_year_last_month = int(yy[yy["year"] == last_year]["date"].max().month)
+is_last_year_partial = last_year_last_month != 12
+
+# etiqueta de año: marcar último año como parcial si aplica
+yy_end["year_label"] = yy_end["year"].astype(str)
+if is_last_year_partial:
+    yy_end.loc[yy_end["year"] == last_year, "year_label"] = f"{last_year} (parcial)"
+
+# Color por signo
+yy_end["color"] = np.where(
+    yy_end["ret_anual"] >= 0,
+    choice_color,
+    "#d62728",
+)
+
+fig2 = px.bar(
+    yy_end,
+    x="year_label",
+    y="ret_anual",
+    title=f"Retorno anual (%) — {choice} (en COP)",
+)
+
+fig2.update_traces(
+    marker_color=yy_end["color"],
+    texttemplate="%{y:.1f}%",
+    textposition="outside",
+    cliponaxis=False,
+    hovertemplate="Año: %{x}<br>Retorno: %{y:.1f}%<extra></extra>",
+)
+
+fig2.update_layout(
+    margin=dict(l=10, r=10, t=60, b=10),
+    showlegend=False,
+    xaxis_title="",
+    yaxis_title="Retorno anual (%)",
+)
+
+# Forzar eje X categórico (evita 2023.5, 2024.5...)
+fig2.update_xaxes(type="category")
+
+st.plotly_chart(fig2, use_container_width=True)
+
+# -----------------------------
+# Extra (solo ETFs): COP vs USD (comparación anual)
+# -----------------------------
+if choice != "COLCAP":
+    st.markdown(
+        """
+### ¿Por qué en COP puede verse distinto a USD?
+Para ETFs (VOO/VTI/VT) hay dos historias al mismo tiempo:
+
+- **En USD:** rendimiento “puro” del ETF.
+- **En COP:** rendimiento del ETF **+** efecto del dólar (TRM).
+
+Cuando el dólar baja (TRM cae), puede “comerse” parte de la ganancia en USD.
+"""
+    )
+
+    # Precio en USD del ETF (serie original)
+    col_usd = {"VOO": "voo_usd", "VTI": "vti_usd", "VT": "vt_usd"}[choice]
+    price_usd = _to_num(df[col_usd])
+
+    tmp_usd = pd.DataFrame({"date": df["date"], "price": price_usd}).dropna().copy()
+    tmp_usd = tmp_usd.sort_values("date")
+
+    # Retorno mensual USD
+    tmp_usd["ret"] = _monthly_returns(tmp_usd["price"]) * 100
+    tmp_usd = tmp_usd.dropna(subset=["ret"]).copy()
+
+    # Retorno anual USD (mismo método que COP: fin de año vs fin de año anterior)
+    yy_u = tmp_usd[["date", "price"]].dropna().copy()
+    yy_u["year"] = yy_u["date"].dt.year
+    yy_u_end = yy_u.groupby("year", as_index=False).last()
+    yy_u_end["ret_anual"] = yy_u_end["price"].pct_change() * 100
+    yy_u_end = yy_u_end.dropna(subset=["ret_anual"]).copy()
+
+    # Etiqueta "parcial" si aplica en USD (misma regla)
+    last_year_u = int(yy_u["year"].max())
+    last_year_u_last_month = int(yy_u[yy_u["year"] == last_year_u]["date"].max().month)
+    is_last_year_u_partial = last_year_u_last_month != 12
+
+    yy_u_end["year_label"] = yy_u_end["year"].astype(str)
+    if is_last_year_u_partial:
+        yy_u_end.loc[yy_u_end["year"] == last_year_u, "year_label"] = f"{last_year_u} (parcial)"
+
+    # Colores por signo (USD usa el mismo color base del activo)
+    yy_u_end["color"] = np.where(yy_u_end["ret_anual"] >= 0, choice_color, "#d62728")
+
+    # Alinear años comunes entre COP y USD (para comparar manzana con manzana)
+    cop_years = set(yy_end["year_label"].astype(str).tolist())
+    usd_years = set(yy_u_end["year_label"].astype(str).tolist())
+    common = [y for y in yy_end["year_label"].astype(str).tolist() if y in usd_years]
+
+    yy_c_plot = yy_end[yy_end["year_label"].astype(str).isin(common)].copy()
+    yy_u_plot = yy_u_end[yy_u_end["year_label"].astype(str).isin(common)].copy()
+
+    colA, colB = st.columns(2)
+
+    with colA:
+        fig_c = px.bar(
+            yy_c_plot,
+            x="year_label",
+            y="ret_anual",
+            title=f"Retorno anual (%) — {choice} en COP",
+        )
+        fig_c.update_traces(
+            marker_color=yy_c_plot["color"],
+            texttemplate="%{y:.1f}%",
+            textposition="outside",
+            cliponaxis=False,
+            hovertemplate="Año: %{x}<br>Retorno: %{y:.1f}%<extra></extra>",
+        )
+        fig_c.update_layout(
+            margin=dict(l=10, r=10, t=60, b=10),
+            showlegend=False,
+            xaxis_title="",
+            yaxis_title="Retorno anual (%)",
+        )
+        fig_c.update_xaxes(type="category")
+        st.plotly_chart(fig_c, use_container_width=True)
+
+    with colB:
+        fig_u = px.bar(
+            yy_u_plot,
+            x="year_label",
+            y="ret_anual",
+            title=f"Retorno anual (%) — {choice} en USD",
+        )
+        fig_u.update_traces(
+            marker_color=yy_u_plot["color"],
+            texttemplate="%{y:.1f}%",
+            textposition="outside",
+            cliponaxis=False,
+            hovertemplate="Año: %{x}<br>Retorno: %{y:.1f}%<extra></extra>",
+        )
+        fig_u.update_layout(
+            margin=dict(l=10, r=10, t=60, b=10),
+            showlegend=False,
+            xaxis_title="",
+            yaxis_title="Retorno anual (%)",
+        )
+        fig_u.update_xaxes(type="category")
+        st.plotly_chart(fig_u, use_container_width=True)
+
+
+# -----------------------------
+# Tabla: últimos 24 meses (formato ancho por activo)
+# -----------------------------
+st.markdown("### Detalle comparativo (últimos 24 meses)")
+st.caption("Comparación mensual en COP para **todos los activos seleccionados** (valor y retorno mensual).")
+
+# Base con últimos 24 meses del rango seleccionado
+base = pd.DataFrame({"date": df["date"]}).dropna().copy()
+base = base.sort_values("date").tail(24).reset_index(drop=True)
+base["Mes"] = base["date"].apply(format_date_yyyy_mm)
+
+out = pd.DataFrame({"Mes": base["Mes"]})
+base_dates = base["date"].values
+
+for lab, col in zip(labels, cols):
+
+    # precio en COP
+    if lab == "COLCAP":
+        price_series = _to_num(df["colcap"])
+    else:
+        price_series = _to_num(df[col]) * _to_num(df["trm_cop"])
+
+    tmp_a = pd.DataFrame({
+        "date": df["date"],
+        f"{lab} (COP)": price_series
+    }).dropna().sort_values("date").copy()
+
+    # retorno mensual %
+    tmp_a[f"{lab} (%)"] = tmp_a[f"{lab} (COP)"].pct_change() * 100
+
+    # quedarnos con los mismos 24 meses de base (por fecha)
+    tmp_a = tmp_a[tmp_a["date"].isin(base_dates)].copy()
+
+    # merge al output (por Mes)
+    tmp_a["Mes"] = tmp_a["date"].apply(format_date_yyyy_mm)
+    tmp_a = tmp_a[["Mes", f"{lab} (COP)", f"{lab} (%)"]]
+
+    out = out.merge(tmp_a, on="Mes", how="left")
+
+# ---- Styler: texto verde/rojo SOLO en columnas (%) ----
+pct_cols = [c for c in out.columns if c.endswith("(%)")]
+
+def _color_sign(v):
+    if pd.isna(v):
+        return ""
+    return "color: #2ca02c; font-weight: 700;" if v >= 0 else "color: #d62728; font-weight: 700;"
+
+fmt_map = {}
+for c in out.columns:
+    if c.endswith("(COP)"):
+        fmt_map[c] = lambda x: format_es_number(x, 0) if pd.notna(x) else ""
+    elif c.endswith("(%)"):
+        fmt_map[c] = lambda x: f"{format_es_number(x, 2)}%" if pd.notna(x) else ""
+
+styler = (
+    out.style
+    .applymap(_color_sign, subset=pct_cols)
+    .format(fmt_map)
+    .hide(axis="index")
+)
+
+st.dataframe(styler, use_container_width=True)
+
+
+# Notas
+with st.expander("Notas (simple)"):
+    st.markdown(
+        """
+- El heatmap muestra por qué invertir no es “subir siempre”: hay meses rojos inevitables y meses muy buenos.
+- Por eso, **aportar mes a mes (DCA)** reduce el riesgo de entrar justo en un mal momento.
+- En ETFs internacionales hay **dos efectos simultáneos**:
+  - **Rendimiento del activo** (en USD).
+  - **Efecto del dólar (TRM)** al convertir a COP.
+- Cuando el dólar baja, una buena rentabilidad en USD puede verse **reducida o anulada en COP**.
+- Cuando el dólar sube, el efecto puede ser el contrario y **amplificar las ganancias**.
+- Para ver cómo estos efectos se traducen en dinero real aportando cada mes, revisa la página **DCA Comparativo**.
+"""
+    )
+
+
+
+
+
+
+
+
+
+
+# ----------------------------------------------------------
+# ----------------------------------------------------------
+# ----------------------------- 7_Cierre_y_recomendaciones.py
+# ----------------------------------------------------------
+# ----------------------------------------------------------
+
+
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT))
+
+import numpy as np
+import pandas as pd
+import streamlit as st
+import plotly.express as px
+
+from src.io import load_data
+from src.dca import simulate_dca_many
+from src.utils_fmt import format_es_number, format_es_int, format_date_yyyy_mm
+from src.ui_cards import inject_kpi_cards_css, kpi_card_html, render_kpi_cards
+
+
+# -----------------------------
+# Colores oficiales (consistentes)
+# -----------------------------
+ASSET_COLORS = {
+    "COLCAP": "#1f77b4",  # azul
+    "VOO": "#ff7f0e",     # naranja
+    "VTI": "#2ca02c",     # verde
+    "VT": "#9467bd",      # morado
+}
+
+SPECS = [
+    {"name": "COLCAP", "price_col": "colcap",   "currency": "COP"},
+    {"name": "VOO",    "price_col": "voo_usd",  "currency": "USD"},
+    {"name": "VTI",    "price_col": "vti_usd",  "currency": "USD"},
+    {"name": "VT",     "price_col": "vt_usd",   "currency": "USD"},
+]
+
+
+# -----------------------------
+# Helpers
+# -----------------------------
+def _to_num(s: pd.Series) -> pd.Series:
+    return pd.to_numeric(s, errors="coerce")
+
+
+def _safe_df_for_specs(df: pd.DataFrame) -> pd.DataFrame:
+    need = {"date", "trm_cop", "colcap", "voo_usd", "vti_usd", "vt_usd"}
+    missing = need - set(df.columns)
+    if missing:
+        st.error(f"Faltan columnas en la base: {sorted(list(missing))}")
+        st.stop()
+
+    d = df.copy()
+    d["date"] = pd.to_datetime(d["date"], errors="coerce").dt.to_period("M").dt.to_timestamp("M")
+    d = d.sort_values("date").reset_index(drop=True)
+
+    # asegurar numéricos
+    for c in ["trm_cop", "colcap", "voo_usd", "vti_usd", "vt_usd"]:
+        d[c] = _to_num(d[c])
+
+    return d
+
+
+def _build_kpi_table(sim_dict: dict[str, pd.DataFrame]) -> pd.DataFrame:
+    rows = []
+    for name, s in sim_dict.items():
+        if s.empty:
+            continue
+        final_value = float(s["value_cop"].iloc[-1])
+        contrib = float(s["contrib_cop_cum"].iloc[-1])
+        gain = final_value - contrib
+        gain_pct = (gain / contrib * 100) if contrib > 0 else np.nan
+        rows.append({
+            "Activo": name,
+            "Aportes (COP)": contrib,
+            "Valor final (COP)": final_value,
+            "Ganancia (COP)": gain,
+            "Ganancia (%)": gain_pct
+        })
+    out = pd.DataFrame(rows)
+    if not out.empty:
+        out = out.sort_values("Valor final (COP)", ascending=False).reset_index(drop=True)
+    return out
+
+
+def _render_cards_from_kpi(kpi: pd.DataFrame, contrib_label: str):
+    inject_kpi_cards_css()
+
+    cards = []
+    for _, r in kpi.iterrows():
+        name = r["Activo"]
+        color = ASSET_COLORS.get(name, "#999999")
+
+        main = f"<b>${format_es_int(r['Valor final (COP)'])} COP</b>"
+        sub = f"Ganancia: <b>{format_es_number(r['Ganancia (%)'], 1)}%</b>"
+
+        cards.append(
+            kpi_card_html(
+                f"{name} — {contrib_label}",
+                main,
+                sub,
+                color
+            )
+        )
+    render_kpi_cards(cards)
+
+
+def _fmt_money_hover(y):
+    # Plotly usa separadores US; forzamos formato ES con separators=".,"
+    return y
+
+
+def _style_text_sign(v):
+    if pd.isna(v):
+        return ""
+    return "color:#2ca02c; font-weight:700;" if v >= 0 else "color:#d62728; font-weight:700;"
+
+
+# -----------------------------
+# Page
+# -----------------------------
+st.set_page_config(page_title="7 Cierre", layout="wide")
+st.title("7) Cierre: invertir no es magia, es constancia (DCA)")
+
+st.markdown(
+    """
+**Mensaje final:**  
+Invertir **no te hace rico rápido**, pero la constancia (aportar mes a mes) + tiempo + diversificación
+pueden construir un patrimonio grande.
+
+Abajo dejamos un “simulador final” con **todo el histórico** para que veas el efecto del tiempo.
+"""
+)
+
+# Cargar TODO el histórico (rango fijo)
+df_all = load_data(prefer="pkl")
+df_all = _safe_df_for_specs(df_all)
+
+start_all = df_all["date"].min()
+end_all = df_all["date"].max()
+
+st.caption(f"Rango fijo (histórico completo): **{format_date_yyyy_mm(start_all)} → {format_date_yyyy_mm(end_all)}**")
+
+
+# -----------------------------
+# Resumen breve de lo visto
+# -----------------------------
+with st.expander("Qué aprendimos en este dashboard (resumen corto)"):
+    st.markdown(
+        """
+- El salario en **COP** puede subir, pero en **USD** puede caer si el dólar sube (TRM).
+- El salario “real” depende de la inflación (IPC): subir nominalmente **no garantiza** más poder adquisitivo.
+- Invertir tiene **rachas** (meses buenos y malos): por eso el DCA es una estrategia práctica.
+- Riesgo importa: drawdowns grandes existen; hay que pensar en horizonte y tolerancia.
+- En ETFs internacionales, el rendimiento en COP incluye **mercado + TRM** (puede ayudar o perjudicar).
+"""
+    )
+
+
+# -----------------------------
+# Simulador final: 4 aportes fijos
+# -----------------------------
+st.markdown("## Simulador final (DCA) — 4 diferentes aportes mensuales")
+
+tabs = st.tabs(["$50.000/mes", "$100.000/mes", "$500.000/mes", "$1.000.000/mes"])
+contribs = [50_000, 100_000, 500_000, 1_000_000]
+
+for tab, contrib in zip(tabs, contribs):
+    with tab:
+        contrib_label = f"${format_es_int(contrib)}/mes"
+
+        sims = simulate_dca_many(df_all, SPECS, contrib_cop=float(contrib))
+        kpi = _build_kpi_table(sims)
+
+        if kpi.empty:
+            st.warning("No pude calcular la simulación con el rango actual.")
+            continue
+
+        # Cards (valor final + ganancia %)
+        _render_cards_from_kpi(kpi, contrib_label)
+
+        # Evolución (líneas) en COP
+        st.markdown("### Evolución del valor acumulado (COP)")
+        lines = []
+        for name, s in sims.items():
+            lines.append(pd.DataFrame({
+                "date": s["date"],
+                "Activo": name,
+                "Valor (COP)": s["value_cop"]
+            }))
+        lines = pd.concat(lines, ignore_index=True).dropna()
+
+        fig = px.line(
+            lines,
+            x="date",
+            y="Valor (COP)",
+            color="Activo",
+            title=f"Valor del portafolio con aportes {contrib_label} (DCA)",
+            color_discrete_map=ASSET_COLORS,
+        )
+        fig.update_layout(
+            hovermode="x unified",
+            margin=dict(l=10, r=10, t=60, b=10),
+            legend=dict(orientation="v", yanchor="top", y=1, xanchor="left", x=1.02),
+            separators=".,",  # miles '.' y decimales ','
+        )
+        fig.update_traces(hovertemplate="%{fullData.name}: %{y:,.0f}<extra></extra>")
+        fig.update_xaxes(title_text="", hoverformat="%Y-%m")
+        st.plotly_chart(fig, use_container_width=True)
+
+        # Tabla resumen (formato + estilo simple)
+        st.markdown("### Tabla resumen (lectura rápida)")
+
+        show = kpi.copy()
+        # formateo en tabla ancho no-styler primero (para ordenar bien)
+        show["Aportes (COP)"] = pd.to_numeric(show["Aportes (COP)"], errors="coerce")
+        show["Valor final (COP)"] = pd.to_numeric(show["Valor final (COP)"], errors="coerce")
+        show["Ganancia (COP)"] = pd.to_numeric(show["Ganancia (COP)"], errors="coerce")
+        show["Ganancia (%)"] = pd.to_numeric(show["Ganancia (%)"], errors="coerce")
+
+        # styler: texto verde/rojo en Ganancia (%)
+        styler = (
+            show.style
+            .applymap(_style_text_sign, subset=["Ganancia (%)"])
+            .format({
+                "Aportes (COP)": lambda x: format_es_int(x) if pd.notna(x) else "",
+                "Valor final (COP)": lambda x: format_es_int(x) if pd.notna(x) else "",
+                "Ganancia (COP)": lambda x: format_es_int(x) if pd.notna(x) else "",
+                "Ganancia (%)": lambda x: f"{format_es_number(x, 1)}%" if pd.notna(x) else "",
+            })
+            .hide(axis="index")
+        )
+        st.dataframe(styler, use_container_width=True)
+
+
+# -----------------------------
+# Cierre (honesto) + aspectos reales
+# -----------------------------
+st.markdown("## Lo importante que NO modelamos aquí (para ser justos)")
+
+st.markdown(
+    """
+Este dashboard muestra la lógica macro (TRM, IPC, rachas, DCA), pero en la vida real hay cosas que también pesan:
+
+- **Comisiones y spreads** (compra/venta, conversión de moneda).
+- **Impuestos** (ganancias, dividendos, retenciones).
+- **Dividendos**: aquí trabajamos como si fuera “precio” (no reinversión explícita).
+- **Reglas locales** y cambios del entorno económico.
+
+En Colombia (2025) hay condiciones e instrumentos con **tratamientos fiscales favorables** en algunos casos,
+y también existen alternativas para exponerse a mercados internacionales desde plataformas locales.
+(Esto no es asesoría legal/tributaria: solo un recordatorio de que el “neto” puede diferir del “bruto”.)
+"""
+)
+
+with st.expander("Cierre final (para llevarse en 30 segundos)"):
+    st.markdown(
+        """
+- Si tu horizonte es corto, vas a sufrir con la volatilidad: **no hay atajos**.
+- Si tu horizonte es largo, el tiempo + constancia + diversificación tienden a mejorar la probabilidad de un buen resultado.
+- “Adivinar el mejor mes” suele fallar; **DCA** suele ser más realista para una persona normal.
+- La pregunta clave no es “¿cuál activo sube más?” sino:
+  **¿cuánto puedo aportar mes a mes sin romper mi vida, y por cuántos años?**
+"""
+    )
+
+
+
+
+
+
+
+
+
+# ----------------------------------------------------------
+# ----------------------------------------------------------
+# ----------------------------- 8_Curiosidades_TRM_y_Base100.py
+# ----------------------------------------------------------
+# ----------------------------------------------------------
+
+
+import sys
+from pathlib import Path
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT))
+
+import streamlit as st
+import pandas as pd
+import numpy as np
+import plotly.graph_objects as go
+
+from src.app_state import sidebar_controls
+from src.prep import build_price_cop_df, build_price_usd_df, base100_many
+
+# -------------------------
+# Formato ES
+# -------------------------
+def fmt_float_es(x: float, dec: int = 1) -> str:
+    if x is None or pd.isna(x):
+        return "—"
+    s = f"{x:,.{dec}f}"
+    return s.replace(",", "X").replace(".", ",").replace("X", ".")
+
+def fmt_pct_es(x: float, dec: int = 1) -> str:
+    if x is None or pd.isna(x):
+        return "—"
+    return fmt_float_es(x * 100, dec=dec) + "%"
+
+# -------------------------
+# Labels y colores LIMPIOS
+# -------------------------
+ASSETS = ["COLCAP", "VOO", "VTI", "VT"]
+
+# colores 
+from src.theme import KPI_ACTIVE_COLORS as COLORS
+
+st.set_page_config(page_title="8 Curiosidades", layout="wide")
+st.title("8) Curiosidades: precios, Base 100 y efecto TRM")
+
+df, _ = sidebar_controls(default_source="pkl", allow_asset_select=False)
+df = df.sort_values("date").copy()
+
+# Horizonte
+n_months = int(df["date"].dt.to_period("M").nunique())
+start_me = df["date"].min().date()
+end_me = df["date"].max().date()
+
+st.markdown("### Resumen del rango seleccionado")
+st.info(f"Rango: {start_me} → {end_me} | Meses: {n_months}")
+
+# ============================================================
+# 1) Base 100 en COP (COLCAP + ETFs convertidos por TRM)
+# ============================================================
+
+st.markdown("## Rendimiento relativo (Base 100) en COP")
+
+st.markdown(
+    """
+**¿Qué muestra esta gráfica?**  
+Compara el **crecimiento relativo** de cada activo en el rango seleccionado, pero **medido en pesos colombianos (COP)**.
+
+**Cómo leerla (Base 100):**
+- Todos arrancan en **100** en el primer mes del rango.
+- Si una línea llega a **150**, significa **+50%** de retorno total en el rango.
+- Si llega a **80**, significa **-20%** en el rango.
+
+**Importante:**  
+- Aquí NO hay aportes mensuales (NO es DCA).  
+- Es solo **precio relativo** (rendimiento del activo).
+- Para ETFs (VOO, VTI, VT): se convierten a COP así: **precio_USD × TRM** (fin de mes).
+"""
+)
+
+price_cop = build_price_cop_df(df)
+
+# Renombrar a limpio (sin COP/USD en el nombre)
+rename_cop = {
+    "COLCAP (COP)": "COLCAP",
+    "VOO (USD)": "VOO",
+    "VTI (USD)": "VTI",
+    "VT (USD)": "VT",
+}
+for k, v in rename_cop.items():
+    if k in price_cop.columns:
+        price_cop = price_cop.rename(columns={k: v})
+
+needed_cop = ["date"] + ASSETS
+missing = [c for c in needed_cop if c not in price_cop.columns]
+if missing:
+    st.error(f"Faltan columnas en price_cop: {missing}. Revisa build_price_cop_df().")
+    st.stop()
+
+# Base100
+b100_cop = base100_many(price_cop, ASSETS, start_value=100.0, prefix="b100_")
+
+# Retorno total del rango (para lectura rápida)
+def total_return_from_b100(b100_series: pd.Series) -> float:
+    s = pd.to_numeric(b100_series, errors="coerce").dropna()
+    if len(s) < 2:
+        return np.nan
+    return (float(s.iloc[-1]) / float(s.iloc[0])) - 1.0
+
+# Mostrar lectura rápida arriba
+end_vals = {}
+for a in ASSETS:
+    end_vals[a] = total_return_from_b100(b100_cop[f"b100_{a}"])
+
+# Top 1 / Bottom 1 (si hay datos)
+valid = {k: v for k, v in end_vals.items() if pd.notna(v)}
+if valid:
+    best = max(valid, key=valid.get)
+    worst = min(valid, key=valid.get)
+
+    st.info(
+        f"Lectura rápida del rango: **{best}** fue el que más subió "
+        f"({fmt_pct_es(valid[best], dec=1)}), y **{worst}** el que menos "
+        f"({fmt_pct_es(valid[worst], dec=1)}). "
+        "Recuerda: esto es **precio en COP** (ETFs incluyen TRM)."
+    )
+
+# Gráfica
+fig1 = go.Figure()
+for name in ASSETS:
+    fig1.add_trace(go.Scatter(
+        x=b100_cop["date"],
+        y=b100_cop[f"b100_{name}"],
+        mode="lines",
+        name=name,
+        line=dict(color=COLORS.get(name, "#999999"), width=2.5),
+    ))
+
+fig1.update_layout(
+    title="Base 100 en COP (ETFs convertidos a COP con TRM del mes)",
+    xaxis_title="",
+    yaxis_title="Índice (Base 100)",
+    hovermode="x unified",
+    legend_title="Activo",
+)
+
+st.plotly_chart(fig1, use_container_width=True)
+
+st.caption(
+    "Nota: Base 100 compara rendimiento relativo del precio. "
+    "DCA es otra cosa: inviertes mes a mes y el resultado depende del calendario de aportes."
+)
+
+
+# ============================================================
+# 2) Base 100 en USD (solo ETFs, sin TRM)
+# ============================================================
+
+st.markdown("## Rendimiento relativo (Base 100) en USD (ETFs sin TRM)")
+
+st.markdown(
+    """
+**¿Qué muestra esta gráfica?**  
+Compara el **rendimiento del ETF en su moneda original (USD)**, o sea: **rendimiento puro del activo**.
+
+**Cómo leerla (Base 100):**
+- Todos arrancan en **100** en el primer mes del rango.
+- Si una línea llega a **160**, significa **+60%** en USD en el rango.
+
+**Importante:**
+- Aquí NO aparece el efecto del dólar/peso (**sin TRM**).
+- Si en COP (gráfica 1) un ETF se ve mejor/peor que aquí, esa diferencia viene del **movimiento de la TRM**.
+"""
+)
+
+price_usd = build_price_usd_df(df)
+
+# Renombrar a limpio
+rename_usd = {
+    "VOO (USD)": "VOO",
+    "VTI (USD)": "VTI",
+    "VT (USD)": "VT",
+}
+for k, v in rename_usd.items():
+    if k in price_usd.columns:
+        price_usd = price_usd.rename(columns={k: v})
+
+etfs = ["VOO", "VTI", "VT"]
+needed_usd = ["date"] + etfs
+missing = [c for c in needed_usd if c not in price_usd.columns]
+if missing:
+    st.error(f"Faltan columnas en price_usd: {missing}. Revisa build_price_usd_df().")
+    st.stop()
+
+# Base100
+b100_usd = base100_many(price_usd, etfs, start_value=100.0, prefix="b100_")
+
+# Retorno total del rango (lectura rápida)
+def total_return_from_b100(b100_series: pd.Series) -> float:
+    s = pd.to_numeric(b100_series, errors="coerce").dropna()
+    if len(s) < 2:
+        return np.nan
+    return (float(s.iloc[-1]) / float(s.iloc[0])) - 1.0
+
+end_vals_usd = {a: total_return_from_b100(b100_usd[f"b100_{a}"]) for a in etfs}
+valid_usd = {k: v for k, v in end_vals_usd.items() if pd.notna(v)}
+
+if valid_usd:
+    best = max(valid_usd, key=valid_usd.get)
+    worst = min(valid_usd, key=valid_usd.get)
+    st.info(
+        f"Lectura rápida del rango (USD): **{best}** fue el ETF con mayor retorno "
+        f"({fmt_pct_es(valid_usd[best], dec=1)}), y **{worst}** el menor "
+        f"({fmt_pct_es(valid_usd[worst], dec=1)})."
+    )
+
+# Gráfica
+fig2 = go.Figure()
+for name in etfs:
+    fig2.add_trace(go.Scatter(
+        x=b100_usd["date"],
+        y=b100_usd[f"b100_{name}"],
+        mode="lines",
+        name=name,
+        line=dict(color=COLORS.get(name, "#999999"), width=2.5),
+    ))
+
+fig2.update_layout(
+    title="Base 100 en USD (rendimiento puro del ETF, sin TRM)",
+    xaxis_title="",
+    yaxis_title="Índice (Base 100)",
+    hovermode="x unified",
+    legend_title="ETF",
+)
+
+st.plotly_chart(fig2, use_container_width=True)
+
+st.caption(
+    "Nota: si Base100 en COP (gráfica 1) difiere de Base100 en USD (esta gráfica), "
+    "la diferencia viene del efecto TRM (apreciación/depreciación COP vs USD)."
+)
+
+
+# ============================================================
+# 3) Efecto TRM: una sola línea (porque se superponen)
+# ============================================================
+st.markdown("## TRM: efecto del tipo de cambio")
+
+st.markdown(
+    """
+**¿Qué muestra esta curva?**  
+Mide cuánto ha cambiado el **tipo de cambio (TRM)** respecto al inicio del rango.
+
+**Cómo leerla (rápido):**
+- **1.00** = TRM igual que al inicio (efecto “neutral”).
+- **1.10** = el USD está ~**10% más caro** que al inicio → en COP, el tipo de cambio **aporta** ~+10% (manteniendo USD).
+- **0.90** = el USD está ~**10% más barato** que al inicio → en COP, el tipo de cambio **resta** ~−10%.
+
+> Importante: esto es **solo TRM**, no incluye el rendimiento del ETF.  
+"""
+)
+
+# La forma más limpia (y exacta) es: índice Base100 de TRM
+if "trm_cop" not in df.columns:
+    st.error("No encuentro la columna 'trm_cop' en el dataframe.")
+    st.stop()
+
+trm_df = df[["date", "trm_cop"]].dropna().copy()
+trm_df["TRM"] = trm_df["trm_cop"].astype(float)
+
+first_trm = trm_df["TRM"].dropna().iloc[0]
+trm_df["ratio_trm"] = trm_df["TRM"] / first_trm  # Base = 1.0 al inicio
+
+fig3 = go.Figure()
+fig3.add_trace(go.Scatter(
+    x=trm_df["date"],
+    y=trm_df["ratio_trm"],
+    mode="lines",
+    name="TRM (ratio)",
+    line=dict(color=COLORS["Efecto TRM"], width=2.8),
+))
+
+fig3.update_layout(
+    title="Efecto del tipo de cambio (TRM) — Base = 1.0 al inicio",
+    xaxis_title="",
+    yaxis_title="Ratio (Base = 1.0)",
+    hovermode="x unified",
+    legend_title="Serie",
+)
+
+st.plotly_chart(fig3, use_container_width=True)
+
+# Texto final más claro (sin “aporta vs manteniéndote en USD” enredado)
+last_ratio = float(trm_df["ratio_trm"].iloc[-1]) if len(trm_df) else np.nan
+if pd.notna(last_ratio):
+    delta = (last_ratio - 1.0) * 100
+    st.caption(
+        f"Nota: Al final del rango, la TRM está en **{last_ratio:.2f}x** vs el inicio "
+        f"(cambio acumulado aprox: **{delta:+.1f}%**)."
+    )
+
+
+# ============================================================
+# Tabla resumen: retornos totales del rango
+# (SIN meter COP/USD en el nombre: lo ponemos en columna “Moneda”)
+# ============================================================
+
+st.markdown("## Resumen numérico del rango (retorno total)")
+
+def total_return_from_b100(b100_series: pd.Series) -> float:
+    s = pd.to_numeric(b100_series, errors="coerce").dropna()
+    if len(s) < 2:
+        return np.nan
+    return (float(s.iloc[-1]) / float(s.iloc[0])) - 1.0
+
+# --- TRM Base100 (siempre disponible para el resumen) ---
+trm_df = df[["date", "trm_cop"]].dropna().copy()
+trm_df["TRM"] = pd.to_numeric(trm_df["trm_cop"], errors="coerce")
+trm_df = trm_df.dropna(subset=["TRM"]).sort_values("date")
+
+if trm_df.shape[0] >= 2:
+    first_trm = float(trm_df["TRM"].iloc[0])
+    trm_df["b100_TRM"] = (trm_df["TRM"] / first_trm) * 100.0
+else:
+    trm_df["b100_TRM"] = np.nan
+
+rows = []
+
+# Helper para evitar KeyError si falta una columna b100
+def safe_b100_return(df_b100: pd.DataFrame, col: str) -> float:
+    if col not in df_b100.columns:
+        return np.nan
+    return total_return_from_b100(df_b100[col])
+
+# COP: COLCAP + ETFs en COP (b100_cop debe existir antes)
+for a in ASSETS:
+    rows.append({
+        "Serie": a,
+        "Moneda": "COP",
+        "Retorno total": safe_b100_return(b100_cop, f"b100_{a}"),
+    })
+
+# USD: ETFs en USD (b100_usd debe existir antes)
+for a in etfs:
+    rows.append({
+        "Serie": a,
+        "Moneda": "USD",
+        "Retorno total": safe_b100_return(b100_usd, f"b100_{a}"),
+    })
+
+# TRM
+rows.append({
+    "Serie": "TRM",
+    "Moneda": "COP/USD",
+    "Retorno total": total_return_from_b100(trm_df["b100_TRM"]),
+})
+
+summary = pd.DataFrame(rows)
+
+# Formato visual
+summary["Retorno total"] = summary["Retorno total"].map(lambda x: fmt_pct_es(x, dec=1) if pd.notna(x) else "—")
+
+st.dataframe(summary, use_container_width=True)
+
+st.caption("Nota: esto es retorno total del precio (Base 100), no DCA. DCA es otra cosa: aporta mes a mes.")
+

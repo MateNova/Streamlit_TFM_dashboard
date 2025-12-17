@@ -1,0 +1,755 @@
+# ----------------------------------------------------------
+# ----------------------------------------------------------
+# ------------------------------- app_state.py
+# ----------------------------------------------------------
+# ----------------------------------------------------------
+
+from __future__ import annotations
+import streamlit as st
+import pandas as pd
+from src.io import load_data
+
+ASSETS = {
+    "COLCAP (COP)": "colcap",
+    "VOO (USD)": "voo_usd",
+    "VTI (USD)": "vti_usd",
+    "VT (USD)": "vt_usd",
+}
+
+def _to_month_end(ts: pd.Timestamp) -> pd.Timestamp:
+    return pd.Timestamp(ts).to_period("M").to_timestamp("M")
+
+def _available_month_ends(df: pd.DataFrame) -> list[pd.Timestamp]:
+    months = df["date"].dropna().dt.to_period("M").drop_duplicates().sort_values()
+    return [p.to_timestamp("M") for p in months]
+
+def _start_from_last_months(max_me: pd.Timestamp, n_months: int) -> pd.Timestamp:
+    """
+    Devuelve el inicio como fin de mes, cubriendo n_months meses incluyendo el mes final.
+    Ej: n_months=2 => (últimos 2 meses)
+        n_months=3 => incluye últimos 3 meses
+    """
+    # restar (n_months-1) meses para incluir el último mes dentro del rango
+    start = max_me - pd.DateOffset(months=n_months - 1)
+    return _to_month_end(start)
+
+def sidebar_controls(default_source: str = "pkl", allow_asset_select: bool = True):
+    st.sidebar.header("Configuración")
+
+    # source = st.sidebar.selectbox(
+    #     "Fuente de datos",
+    #     options=["pkl", "std", "es"],
+    #     index=["pkl", "std", "es"].index(default_source),
+    # )
+    source = "pkl"  # Fuente fija (oculta al usuario)
+
+    df = load_data(prefer=source).sort_values("date").copy()
+
+    months = _available_month_ends(df)
+    if not months:
+        raise ValueError("No hay fechas válidas en la columna 'date'.")
+
+    min_me = months[0]
+    max_me = months[-1]  # último mes del dataset manda
+
+    st.sidebar.subheader("Rango (mensual)")
+
+    # Presets definidos en meses (más robusto)
+    PRESETS = [
+        ("Últimos 2 meses", 2),
+        ("Últimos 3 meses", 3),
+        ("Últimos 6 meses", 6),
+        ("Último 1 año", 12),
+        ("Últimos 2 años", 24),
+        ("Últimos 5 años", 60),
+        ("Últimos 10 años", 120),
+        ("Últimos 15 años", 180),
+    ]
+
+    preset_labels = ["Personalizado"] + [p[0] for p in PRESETS] + ["Todo"]
+
+    preset = st.sidebar.selectbox(
+        "Atajo de rango",
+        options=preset_labels,
+        index=preset_labels.index("Últimos 5 años") if "Últimos 5 años" in preset_labels else 0,
+        help="El rango siempre termina en el último mes disponible del dataset.",
+    )
+
+    if preset == "Todo":
+        start_me = min_me
+        end_me = max_me
+    elif preset != "Personalizado":
+        # buscar meses del preset
+        n_months = dict(PRESETS)[preset]
+        start_me = _start_from_last_months(max_me, n_months)
+        # recortar al mínimo disponible
+        if start_me < min_me:
+            start_me = min_me
+        end_me = max_me
+    else:
+        # Personalizado: año+mes inicio (fin siempre en max_me)
+        years = sorted({d.year for d in months})
+        year_sel = st.sidebar.selectbox(
+            "Año inicio",
+            options=years,
+            index=max(0, len(years) - 10),
+        )
+        months_in_year = sorted({d.month for d in months if d.year == year_sel})
+        month_sel = st.sidebar.selectbox(
+            "Mes inicio",
+            options=months_in_year,
+            format_func=lambda m: f"{m:02d}",
+            index=0,
+        )
+
+        start_me = _to_month_end(pd.Timestamp(year_sel, month_sel, 1))
+        end_me = max_me
+
+        # Si el mes exacto no existe (por huecos), ajusta al primer mes >= start_me
+        if start_me not in months:
+            candidates = [m for m in months if m >= start_me]
+            start_me = candidates[0] if candidates else min_me
+
+    # Normalizar fechas del df a fin de mes
+    df["date"] = df["date"].dt.to_period("M").dt.to_timestamp("M")
+    df_f = df[(df["date"] >= start_me) & (df["date"] <= end_me)].copy()
+
+    # Selector de activos
+    selected_assets = None
+    if allow_asset_select:
+        labels = list(ASSETS.keys())
+        selected_labels = st.sidebar.multiselect(
+            "Activos",
+            options=labels,
+            default=["COLCAP (COP)", "VOO (USD)", "VTI (USD)", "VT (USD)"],
+        )
+        selected_assets = [ASSETS[l] for l in selected_labels]
+
+    # Info final
+    st.sidebar.caption(f"Fin (fijo): {end_me.date()}")
+    st.sidebar.caption(f"Rango: {start_me.date()} → {end_me.date()}")
+
+    return df_f, selected_assets
+
+
+
+
+
+
+
+
+
+
+
+
+
+# ----------------------------------------------------------
+# ----------------------------------------------------------
+# ------------------------------- dca.py
+# ----------------------------------------------------------
+# ----------------------------------------------------------
+
+from __future__ import annotations
+import pandas as pd
+import numpy as np
+
+def simulate_dca(
+    df: pd.DataFrame,
+    price_col: str,
+    contrib_cop: float,
+    trm_col: str = "trm_cop",
+    currency: str = "COP",  # "COP" o "USD"
+) -> pd.DataFrame:
+    """
+    Simula DCA mensual comprando al precio fin de mes.
+
+    - Si currency="COP": compra unidades con contrib_cop / price
+    - Si currency="USD": convierte contrib_cop a USD usando TRM del mes: contrib_usd = contrib_cop / trm
+                        luego compra unidades: contrib_usd / price_usd
+
+    Retorna un DF con:
+      date, price, contrib_cop, contrib_asset, units_bought, units, value_cop, value_asset
+    """
+    d = df[["date", price_col, trm_col]].copy()
+    d = d.dropna(subset=["date", price_col, trm_col]).sort_values("date").reset_index(drop=True)
+
+    if contrib_cop <= 0:
+        raise ValueError("contrib_cop debe ser > 0")
+
+    d["price"] = d[price_col].astype(float)
+    d["trm"] = d[trm_col].astype(float)
+
+    d["contrib_cop"] = float(contrib_cop)
+
+    if currency.upper() == "COP":
+        d["contrib_asset"] = d["contrib_cop"]  # en COP
+        d["units_bought"] = d["contrib_asset"] / d["price"]
+    elif currency.upper() == "USD":
+        d["contrib_asset"] = d["contrib_cop"] / d["trm"]  # en USD
+        d["units_bought"] = d["contrib_asset"] / d["price"]
+    else:
+        raise ValueError("currency debe ser 'COP' o 'USD'")
+
+    d["units"] = d["units_bought"].cumsum()
+
+    # Valor en moneda del activo
+    d["value_asset"] = d["units"] * d["price"]
+
+    # Valor en COP (si el activo está en USD, multiplicamos por TRM)
+    if currency.upper() == "COP":
+        d["value_cop"] = d["value_asset"]
+    else:
+        d["value_cop"] = d["value_asset"] * d["trm"]
+
+    # Aportes acumulados
+    d["contrib_cop_cum"] = d["contrib_cop"].cumsum()
+
+    return d
+
+
+def cagr_from_series(value_series: pd.Series, periods_per_year: int = 12) -> float:
+    """
+    CAGR aproximado usando primer y último valor.
+    """
+    v = value_series.dropna().astype(float)
+    if len(v) < 2:
+        return np.nan
+    start, end = float(v.iloc[0]), float(v.iloc[-1])
+    if start <= 0:
+        return np.nan
+    n_periods = len(v) - 1
+    years = n_periods / periods_per_year
+    if years <= 0:
+        return np.nan
+    return (end / start) ** (1 / years) - 1
+
+
+def monthly_returns(value_series: pd.Series) -> pd.Series:
+    v = value_series.astype(float)
+    return v.pct_change()
+
+
+def max_drawdown_from_value(value_series: pd.Series) -> float:
+    v = value_series.dropna().astype(float)
+    if len(v) < 2:
+        return np.nan
+    peak = v.cummax()
+    dd = (v / peak) - 1.0
+    return float(dd.min())
+
+
+def simulate_dca_many(df: pd.DataFrame, specs: list[dict], contrib_cop: float) -> dict[str, pd.DataFrame]:
+    """
+    specs: lista de dicts con:
+      - name: etiqueta
+      - price_col: columna precio
+      - currency: "COP" o "USD"
+    retorna dict[name] = sim_df
+    """
+    out = {}
+    for sp in specs:
+        out[sp["name"]] = simulate_dca(
+            df=df,
+            price_col=sp["price_col"],
+            contrib_cop=contrib_cop,
+            currency=sp["currency"],
+        )
+    return out
+
+
+
+
+
+
+
+
+
+
+
+# ----------------------------------------------------------
+# ----------------------------------------------------------
+# ------------------------------- io.py
+# ----------------------------------------------------------
+# ----------------------------------------------------------
+
+from __future__ import annotations
+
+from pathlib import Path
+import pandas as pd
+import streamlit as st
+
+# Rutas (desde app/ hacia data/curated)
+PROJECT_ROOT = Path(__file__).resolve().parents[1]  # .../TFM
+DATA_CURATED = PROJECT_ROOT / "data" / "curated"
+
+PKL_FILE = DATA_CURATED / "tfm_monthend.pkl"
+CSV_STD_FILE = DATA_CURATED / "tfm_monthend_std.csv"
+CSV_ES_FILE = DATA_CURATED / "tfm_monthend_es.csv"
+
+
+@st.cache_data(show_spinner=False)
+def load_data(prefer: str = "pkl") -> pd.DataFrame:
+    """
+    Carga el dataset consolidado.
+    prefer:
+      - "pkl" (recomendado para Streamlit)
+      - "std" (csv con separador ,)
+      - "es"  (csv con separador ;)
+    """
+    prefer = (prefer or "pkl").lower().strip()
+
+    if prefer == "pkl" and PKL_FILE.exists():
+        df = pd.read_pickle(PKL_FILE)
+    elif prefer == "std" and CSV_STD_FILE.exists():
+        df = pd.read_csv(CSV_STD_FILE, sep=",", encoding="utf-8")
+    elif prefer == "es" and CSV_ES_FILE.exists():
+        df = pd.read_csv(CSV_ES_FILE, sep=";", encoding="utf-8")
+    else:
+        # fallback automático
+        if PKL_FILE.exists():
+            df = pd.read_pickle(PKL_FILE)
+        elif CSV_STD_FILE.exists():
+            df = pd.read_csv(CSV_STD_FILE, sep=",", encoding="utf-8")
+        elif CSV_ES_FILE.exists():
+            df = pd.read_csv(CSV_ES_FILE, sep=";", encoding="utf-8")
+        else:
+            raise FileNotFoundError(
+                f"No encontré dataset en {DATA_CURATED}. "
+                f"Esperaba: {PKL_FILE.name} o {CSV_STD_FILE.name} o {CSV_ES_FILE.name}"
+            )
+
+    # Normalizar tipos
+    if "date" in df.columns:
+        df["date"] = pd.to_datetime(df["date"], errors="coerce")
+    else:
+        raise ValueError("El dataset no trae columna 'date'.")
+
+    # Orden y limpieza mínima
+    df = df.sort_values("date").reset_index(drop=True)
+
+    # Asegurar que el resto (no date) sea numérico cuando se pueda
+    for c in df.columns:
+        if c == "date":
+            continue
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+
+    return df
+
+
+def get_min_max_dates(df: pd.DataFrame):
+    return df["date"].min(), df["date"].max()
+
+
+def filter_by_date(df: pd.DataFrame, start_date, end_date) -> pd.DataFrame:
+    mask = (df["date"] >= pd.to_datetime(start_date)) & (df["date"] <= pd.to_datetime(end_date))
+    return df.loc[mask].copy()
+
+
+
+
+
+
+
+
+
+
+
+
+# ----------------------------------------------------------
+# ----------------------------------------------------------
+# ------------------------------- prep.py
+# ----------------------------------------------------------
+# ----------------------------------------------------------
+
+from __future__ import annotations
+import pandas as pd
+import numpy as np
+
+
+# Pag 11 IPC
+def ipc_index_from_yoy(ipc_yoy_pct: pd.Series, base: float = 100.0) -> pd.Series:
+    """
+    Reconstruye un índice IPC (base=100) a partir de una serie YoY% mensual.
+
+    Supuesto: la variación YoY del mes t es:
+      IPC_index[t] / IPC_index[t-12] - 1 = yoy[t]
+    Entonces: IPC_index[t] = IPC_index[t-12] * (1 + yoy[t])
+
+    Nota: Esto genera un índice consistente para deflactar, pero depende de que el YoY sea mensual.
+    """
+    yoy = pd.to_numeric(ipc_yoy_pct, errors="coerce") / 100.0
+    idx = pd.Series(index=yoy.index, dtype="float64")
+
+    if len(yoy) == 0:
+        return idx
+
+    # inicializar primeros 12 meses con base (no afecta comparativos Base100, pero sí niveles)
+    idx.iloc[:12] = base
+
+    for i in range(12, len(yoy)):
+        if pd.isna(yoy.iloc[i]) or pd.isna(idx.iloc[i - 12]):
+            idx.iloc[i] = np.nan
+        else:
+            idx.iloc[i] = idx.iloc[i - 12] * (1.0 + yoy.iloc[i])
+
+    return idx
+
+
+# Pag 60 TRM y Base 100
+def add_returns(df: pd.DataFrame, col: str, out_col: str | None = None) -> pd.DataFrame:
+    """Retorno mensual simple: (P_t / P_{t-1}) - 1"""
+    out_col = out_col or f"ret_{col}"
+    df = df.sort_values("date").copy()
+    df[out_col] = df[col].pct_change()
+    return df
+
+def add_log_returns(df: pd.DataFrame, col: str, out_col: str | None = None) -> pd.DataFrame:
+    """Retorno log: ln(P_t / P_{t-1})"""
+    out_col = out_col or f"logret_{col}"
+    df = df.sort_values("date").copy()
+    df[out_col] = np.log(df[col] / df[col].shift(1))
+    return df
+
+
+def base100(
+    df: pd.DataFrame,
+    col: str,
+    start_value: float = 100.0,
+    out_col: str | None = None,
+) -> pd.DataFrame:
+    """
+    Índice base 100 desde el primer valor válido y > 0.
+    - Evita arranques raros cuando el primer valor es 0 / NaN.
+    """
+    out_col = out_col or f"b100_{col}"
+    d = df.copy()
+
+    s = pd.to_numeric(d[col], errors="coerce").replace([np.inf, -np.inf], np.nan)
+    first_valid = s.dropna()
+
+    if first_valid.empty:
+        d[out_col] = np.nan
+        return d
+
+    first = float(first_valid.iloc[0])
+    if first <= 0:
+        d[out_col] = np.nan
+        return d
+
+    d[out_col] = (s / first) * float(start_value)
+    return d
+
+
+def build_price_cop_df(
+    df: pd.DataFrame,
+    *,
+    trm_col: str = "trm_cop",
+    colcap_col: str = "colcap",
+    voo_col: str = "voo_usd",
+    vti_col: str = "vti_usd",
+    vt_col: str = "vt_usd",
+) -> pd.DataFrame:
+    """
+    Construye un DF de 'precios en COP' para comparar rendimiento de los ACTIVOS (no del DCA).
+    - COLCAP ya viene en COP (índice)
+    - ETFs en USD se convierten a COP: precio_usd * TRM del mes
+    """
+    need = ["date", trm_col, colcap_col, voo_col, vti_col, vt_col]
+    d = df[need].copy()
+
+    d["COLCAP (COP)"] = pd.to_numeric(d[colcap_col], errors="coerce")
+    trm = pd.to_numeric(d[trm_col], errors="coerce")
+
+    d["VOO (USD)"] = pd.to_numeric(d[voo_col], errors="coerce") * trm
+    d["VTI (USD)"] = pd.to_numeric(d[vti_col], errors="coerce") * trm
+    d["VT (USD)"]  = pd.to_numeric(d[vt_col], errors="coerce")  * trm
+
+    return d[["date", "COLCAP (COP)", "VOO (USD)", "VTI (USD)", "VT (USD)"]]
+
+
+def base100_many(
+    df: pd.DataFrame,
+    cols: list[str],
+    start_value: float = 100.0,
+    prefix: str = "b100_",
+) -> pd.DataFrame:
+    """
+    Aplica base100() a varias columnas y devuelve DF con columnas base100.
+    """
+    out = df.copy()
+    for c in cols:
+        out = base100(out, c, start_value=start_value, out_col=f"{prefix}{c}")
+    keep = ["date"] + [f"{prefix}{c}" for c in cols]
+    return out[keep]
+
+
+def build_price_usd_df(
+    df: pd.DataFrame,
+    *,
+    voo_col: str = "voo_usd",
+    vti_col: str = "vti_usd",
+    vt_col: str = "vt_usd",
+) -> pd.DataFrame:
+    """
+    Precios en USD (ETFs). Sirve para ver rendimiento puro del ETF sin TRM.
+    """
+    d = df[["date", voo_col, vti_col, vt_col]].copy()
+    d["VOO (USD)"] = pd.to_numeric(d[voo_col], errors="coerce")
+    d["VTI (USD)"] = pd.to_numeric(d[vti_col], errors="coerce")
+    d["VT (USD)"]  = pd.to_numeric(d[vt_col], errors="coerce")
+    return d[["date", "VOO (USD)", "VTI (USD)", "VT (USD)"]]
+
+
+def base100_many_inplace(
+    df: pd.DataFrame,
+    cols: list[str],
+    start_value: float = 100.0,
+    prefix: str = "b100_",
+) -> pd.DataFrame:
+    """
+    Devuelve df con columnas base100 añadidas (no recorta columnas).
+    """
+    out = df.copy()
+    for c in cols:
+        out = base100(out, c, start_value=start_value, out_col=f"{prefix}{c}")
+    return out
+
+
+def max_drawdown(price: pd.Series) -> float:
+    """Max drawdown de una serie de precios (float)."""
+    p = price.astype(float)
+    running_max = p.cummax()
+    dd = (p / running_max) - 1.0
+    return float(dd.min())
+
+def drawdown_series(price: pd.Series) -> pd.Series:
+    p = price.astype(float)
+    running_max = p.cummax()
+    return (p / running_max) - 1.0
+
+
+
+
+
+
+
+
+
+
+
+
+
+# ----------------------------------------------------------
+# ----------------------------------------------------------
+# ------------------------------- theme.py
+# ----------------------------------------------------------
+# ----------------------------------------------------------
+
+# src/theme.py
+ASSET_COLORS = {
+    "COLCAP": "#1f77b4",
+    "VOO": "#ff7f0e",
+    "VTI": "#2ca02c",
+    "VT": "#9467bd",
+    "TRM": "#ff7f0e",
+    "Efecto_TRM": "#d62728",
+    "IPC": "#ff7f0e",
+    "SMLV_COP": "#1f77b4",
+    "SMLV_USD": "#2ca02c",
+    "SMLV_REAL": "#2ca02c",
+    "Otros": "#9467bd",
+}
+
+# Para Plotly color_discrete_map (etiquetas humanas)
+PLOTLY_SERIES_COLORS = {
+    "SMLV nominal (COP)": ASSET_COLORS["SMLV_COP"],
+    "SMLV (COP)": ASSET_COLORS["SMLV_COP"],
+    "SMLV nominal": ASSET_COLORS["SMLV_COP"],
+    "SMLV real (COP)": ASSET_COLORS["SMLV_REAL"],
+    "SMLV real (USD)": ASSET_COLORS["SMLV_REAL"],
+    "SMLV real": ASSET_COLORS["SMLV_REAL"],
+    "SMLV real YoY": ASSET_COLORS["IPC"],
+    "IPC": ASSET_COLORS["IPC"],
+    "IPC (índice)": ASSET_COLORS["IPC"],
+    "SMLV nominal Base100": ASSET_COLORS["SMLV_COP"],
+    "SMLV real Base100": ASSET_COLORS["SMLV_REAL"],
+    "IPC Base100": ASSET_COLORS["IPC"],
+    "TRM Base100": ASSET_COLORS["TRM"],
+    "TRM (COP/USD)": ASSET_COLORS["TRM"],
+    "SMLV (USD) Base100": ASSET_COLORS["SMLV_USD"],
+    "SMLV (USD)": ASSET_COLORS["SMLV_USD"],
+    "USD por $1.000 COP": ASSET_COLORS["Otros"],
+    "Cambio real total": ASSET_COLORS["Otros"],
+}
+
+# Para KPIs por “Activo” (DCA)
+KPI_ACTIVE_COLORS = {
+    "COLCAP": ASSET_COLORS["COLCAP"],
+    "VOO": ASSET_COLORS["VOO"],
+    "VTI": ASSET_COLORS["VTI"],
+    "VT": ASSET_COLORS["VT"],
+    "SMLV": ASSET_COLORS["SMLV_COP"],
+    "TRM": ASSET_COLORS["TRM"],
+    "Efecto TRM": ASSET_COLORS["Efecto_TRM"],
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# ----------------------------------------------------------
+# ----------------------------------------------------------
+# ------------------------------- ui_cards.py
+# ----------------------------------------------------------
+# ----------------------------------------------------------
+
+# src/ui_cards.py
+from __future__ import annotations
+import streamlit as st
+
+
+def inject_kpi_cards_css() -> None:
+    """Inyecta el CSS de las tarjetas KPI (una sola vez por página)."""
+    st.markdown(
+        """
+<style>
+.kpi4-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+.kpi-card { padding: 14px 16px; border-radius: 14px; border: 1px solid rgba(255,255,255,0.10); background: rgba(255,255,255,0.03); }
+.kpi-title { font-size: 0.9rem; opacity: .85; margin-bottom: 8px; display:flex; align-items:center; gap:10px; }
+.dot { width: 10px; height: 10px; border-radius: 50%; display:inline-block; }
+.kpi-main { font-size: 1.4rem; font-weight: 800; line-height: 1.15; }
+.kpi-sub { font-size: 0.85rem; opacity: 0.8; margin-top: 6px; }
+</style>
+""",
+        unsafe_allow_html=True,
+    )
+
+
+def kpi_card_html(title: str, main: str, sub: str, color: str = "#999999") -> str:
+    """
+    Devuelve el HTML de una tarjeta KPI.
+    Importante: sin indentación al inicio (para que Streamlit no lo interprete como code block).
+    """
+    return (
+        f"<div class='kpi-card'>"
+        f"  <div class='kpi-title'><span class='dot' style='background:{color};'></span>{title}</div>"
+        f"  <div class='kpi-main'>{main}</div>"
+        f"  <div class='kpi-sub'>{sub}</div>"
+        f"</div>"
+    )
+
+
+def render_kpi_cards(cards: list[str], cols: int = 4) -> None:
+    """
+    Renderiza una grilla de tarjetas KPI.
+    cols por defecto 4 (tu estándar).
+    """
+    grid_class = f"kpi{cols}-grid" if cols == 4 else "kpi4-grid"
+    st.markdown(f"<div class='{grid_class}'>" + "".join(cards) + "</div>", unsafe_allow_html=True)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# ----------------------------------------------------------
+# ----------------------------------------------------------
+# ------------------------------- utils_fmt.py
+# ----------------------------------------------------------
+# ----------------------------------------------------------
+
+
+import numpy as np
+import pandas as pd
+
+
+# =============================
+# Variaciones porcentuales
+# =============================
+def pct_change_safe(s: pd.Series, periods: int = 12) -> pd.Series:
+    """
+    % change seguro (devuelve NaN si no hay datos suficientes).
+    Por defecto: YoY (12 meses) para series mensuales.
+    """
+    s = pd.to_numeric(s, errors="coerce")
+    return s.pct_change(periods=periods) * 100
+
+
+# =============================
+# Base 100 (Series)
+# =============================
+def base100_series(s: pd.Series) -> pd.Series:
+    """
+    Convierte una serie a Base 100 usando el primer valor no nulo.
+    Útil para comparaciones relativas (nivel).
+    """
+    s = pd.to_numeric(s, errors="coerce")
+    first_valid = s.dropna()
+    if first_valid.empty:
+        return pd.Series(index=s.index, dtype="float64")
+    base = first_valid.iloc[0]
+    return (s / base) * 100
+
+
+# =============================
+# Formato numérico ES
+# =============================
+def format_es_number(x, decimals: int = 2) -> str:
+    """
+    Formato español:
+    - miles con '.'
+    - decimales con ','
+    """
+    if x is None or (isinstance(x, float) and np.isnan(x)):
+        return ""
+    try:
+        s = f"{float(x):,.{decimals}f}"
+        # US -> ES: 1,234,567.89  =>  1.234.567,89
+        return s.replace(",", "X").replace(".", ",").replace("X", ".")
+    except Exception:
+        return ""
+
+
+def format_es_int(x) -> str:
+    """Formato entero en estilo ES."""
+    return format_es_number(x, decimals=0)
+
+
+# =============================
+# Formato de fecha
+# =============================
+def format_date_yyyy_mm(d) -> str:
+    """
+    Fecha compacta YYYY-MM (sin hora).
+    """
+    try:
+        return pd.to_datetime(d).strftime("%Y-%m")
+    except Exception:
+        return ""
+
+
+

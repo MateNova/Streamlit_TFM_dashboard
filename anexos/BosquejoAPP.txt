@@ -1,0 +1,163 @@
+1) Cómo dejar la estructura de carpetas (limpia y “TFM-friendly”)
+
+Tu estructura actual está bien encaminada. Yo la dejaría así (mínimos cambios):
+
+TFM/
+│  README.md
+│  requirements.txt
+│  .gitignore
+│
+├─ app/                      # Streamlit (solo UI)
+│   ├─ Home.py
+│   └─ pages/
+│       ├─ 1_Salario_y_poder_adquisitivo.py
+│       ├─ 2_DCA_Simulador.py
+│       ├─ 3_Riesgo_Drawdowns.py
+│       ├─ 4_TRM_vs_COLCAP.py
+│       └─ 5_Heatmap_retornos.py
+│
+├─ src/                      # lógica reusable (NO UI)
+│   ├─ __init__.py
+│   ├─ io.py                 # carga datos (pkl/csv), cache helpers
+│   ├─ prep.py               # returns, base100, deflactar, USD conversion
+│   ├─ metrics.py            # CAGR, vol, maxDD, meses positivos
+│   ├─ dca.py                # simulación DCA + XIRR
+│   └─ charts.py             # funciones plotly (para no repetir código)
+│
+├─ data/
+│   ├─ raw/                  # tus 3 fuentes
+│   └─ curated/              # tfm_monthend.pkl + csvs
+│
+├─ etl/
+│   ├─ etl_consolidate_monthend.py
+│   └─ (otros scripts si luego automatizas)
+│
+├─ docs/                     # entregables, redacción, figuras
+└─ anexos/                   # encuestas, capturas, etc.
+
+
+Por qué así: separas “UI” (app) de “cálculos” (src). En el entregable, esto se defiende fácil como arquitectura.
+
+2) Qué archivos .py necesitas (y qué hace cada uno)
+src/io.py
+
+load_data(prefer="pkl") → lee tfm_monthend.pkl (rápido) o *_std.csv.
+
+Asegura tipos: date datetime, columnas float.
+
+Deja el DF “listo”.
+
+src/prep.py
+
+add_returns(df, cols) → retornos mensuales.
+
+base100(df, col, start=100) → índices base 100.
+
+to_real(df, nominal_col, ipc_col) → deflactar (cuando tengas IPC índice; por ahora puedes dejarlo pendiente si solo tienes YoY).
+
+to_usd(df, cop_col, trm_col) → conversiones.
+
+src/metrics.py
+
+cagr(series) / ann_vol(returns) / max_drawdown(series) / %meses_positivos.
+
+src/dca.py
+
+simulate_dca(prices, contribution) → valor final y serie.
+
+xirr(cashflows) (si te da guerra, lo resolvemos con scipy o una búsqueda numérica simple).
+
+src/charts.py
+
+funciones plotly: líneas, barras, drawdown chart, scatter, heatmap.
+
+3) Bosquejo del App: navegación y dónde van las visualizaciones
+Home.py (Landing)
+
+Objetivo: que alguien no técnico entienda qué va a ver.
+
+Tarjetas tipo “¿Qué vas a poder responder?”
+
+Selector global: rango de fechas (start/end) y “activo” (COLCAP/VOO/VTI/VT)
+
+Mini KPIs globales (TRM promedio, inflación YoY promedio, etc.)
+
+Link a metodología (colapsable) + botón “Actualizar datos” (si luego automatizas)
+
+Visual corto:
+
+Línea simple: SMLV vs TRM (dos ejes o normalizado base100)
+
+Página 1: Salario_y_poder_adquisitivo
+
+Visualizaciones:
+
+SMLV nominal (COP) vs tiempo (línea)
+
+SMLV en USD = smlv_cop / trm_cop (línea)
+
+TRM (línea secundaria o chart aparte)
+
+Si luego construyes IPC índice: SMLV real (línea)
+
+Texto guiado (corto):
+
+“En pesos sube… en dólares depende de TRM…”
+
+2–3 bullets automáticos con stats (p.ej. variación total, peor año, etc.)
+
+Página 2: DCA_Simulador
+
+Inputs (sidebar):
+
+aporte mensual (COP)
+
+activo: COLCAP vs VOO vs VTI vs VT
+
+rango fechas
+
+opción: invertir en COP (COLCAP) vs USD (ETFs)
+
+Visualizaciones:
+
+Línea: valor del portafolio DCA por activo (comparativo)
+
+Barras/KPI: XIRR, CAGR, Vol, MaxDD
+
+Tabla resumen final por activo
+
+Página 3: Riesgo_Drawdowns
+
+Visualizaciones:
+
+Chart drawdown por activo (líneas)
+
+KPI: Max Drawdown del periodo + “tiempo de recuperación” (opcional)
+
+Histograma de retornos mensuales (por activo) si quieres
+
+Página 4: TRM_vs_COLCAP
+
+Visualizaciones:
+
+Scatter: retorno mensual TRM vs retorno mensual COLCAP
+
+Correlación (KPI)
+
+Línea doble: TRM base100 vs COLCAP base100 (para storytelling)
+
+Página 5: Heatmap_retornos
+
+Visualizaciones:
+
+Heatmap Año×Mes de retornos mensuales por activo (selector de activo)
+
+“Top 5 mejores meses / peores meses” (tabla)
+
+Marcar periodos críticos
+
+4) Cómo lo vas a correr (simple y limpio)
+
+En raíz: requirements.txt
+
+Ejecutas: streamlit run app/Home.py
